@@ -5,17 +5,21 @@
 Trace-graph is a tool for leveraging time-sampling event traces on Linux systems
 and plotting them on the [Perfetto UI](https://ui.perfetto.dev/) for visual analysis.
 
-For example, run the following command to capture the scheduler ftrace and convert it
-to the native Perfetto trace format
+For example, run the following command to capture the scheduler ftrace as a native
+Perfetto trace
 ([synthetic track event](https://perfetto.dev/docs/reference/synthetic-track-event)).
 ```
-$ sudo scripts/tracer.sh -o trace_output --ftrace sched "sleep 5"
-$ parser/main.py trace_output --output trace.pftrace
+$ scripts/tracer.sh "sleep 5"
 ```
 
-Then you can put `trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev/) for visualization.
+Then open `./trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev/).
 
-The parser depends on the [`perfetto`](https://pypi.org/project/perfetto/) Python package:
+`tracer.sh` asks for root through `sudo` by itself; the target command also runs
+as root. With no event, tracer or probe selected it records `--ftrace sched`. Raw
+logs go to `/tmp/trace_log`, or to the directory given with `-o`. An existing
+directory is only replaced if it is empty or came from an earlier run.
+
+It depends on the [`perfetto`](https://pypi.org/project/perfetto/) Python package:
 ```
 $ pip install perfetto
 ```
@@ -55,12 +59,7 @@ can be plotted as counter tracks. The leading `# ...` header line names the
 columns (otherwise they fall back to `v1, v2, ...`); every column becomes one
 counter track grouped under `counter/<file basename>`.
 
-Pass each file with `--counter`. The argument is resolved against the input
-directory and accepts globs. For example:
-
-```
-$ parser/main.py trace_output --counter 'ss_*.counter'
-```
+Every `*.counter` file in the output directory is plotted.
 
 ### Pre-command warmup trim
 
@@ -96,8 +95,8 @@ repeatable and may be mixed with `-e`:
 Combine presets freely — repeat the option, or pass a comma-separated list:
 
 ```
-$ sudo scripts/tracer.sh --ftrace sched --ftrace irq -o trace_output "sleep 5"
-$ sudo scripts/tracer.sh --ftrace sched,irq,bio      -o trace_output "sleep 5"
+$ scripts/tracer.sh --ftrace sched --ftrace irq -o trace_output "sleep 5"
+$ scripts/tracer.sh --ftrace sched,irq,bio      -o trace_output "sleep 5"
 ```
 
 ## Tracer helpers
@@ -107,11 +106,10 @@ useful, time-aligned data alongside the ftrace. Each `-t` is repeatable, runs
 in the background while the target command executes, and is stopped when the
 target exits. The bundled helpers below also have a shorthand `--tracer <name>`
 form that starts the matching sampler and converts its raw file into a counter
-once the target exits, printing the exact `parser/main.py` command to plot the
-result:
+once the target exits:
 
 ```
-$ sudo scripts/tracer.sh --ftrace sched --tracer ss,netstat,interrupts,diskstats -o trace_output "sleep 5"
+$ scripts/tracer.sh --ftrace sched --tracer ss,netstat,interrupts,diskstats -o trace_output "sleep 5"
 ```
 
 | Option                | Samples              | Produces                 |
@@ -122,85 +120,23 @@ $ sudo scripts/tracer.sh --ftrace sched --tracer ss,netstat,interrupts,diskstats
 | `--tracer diskstats`  | `/proc/diskstats`    | `diskstats_*.counter`    |
 
 `--tracer` accepts the same comma-separated form as `--ftrace` (e.g.
-`--tracer ss,netstat`). The verbose `-t` form documented below stays available
-for custom helpers or non-default sampling periods.
+`--tracer ss,netstat`).
 
-### Network sampling
+`ss` and `netstat` cover the network. `interrupts` sums each IRQ's per-CPU
+counts; they are cumulative since boot, so the slope of each track is the
+interrupt rate. It complements `--ftrace irq`, which gives per-interrupt
+entry/exit slices. `diskstats` gives per-device throughput and IOPS
+(`read_bps, write_bps, read_iops, write_iops`).
 
-Network state is collected in two steps to keep the sampling loop cheap.
+### Custom helpers
 
-1. **Sample raw snapshots.** Each sampler writes one `@TS`-delimited raw file.
-   Hand them to `tracer.sh` with `-t` (repeatable) — they run in the
-   background alongside the target command and are stopped when it exits:
+Pass your own helper with `-t`. Whatever it writes to `$OUTPUT/*.counter` in the
+[general_counter format](#general_counter-format) is plotted automatically.
+Keep the single quotes so that `tracer.sh` expands `$OUTPUT`:
 
-   ```
-   $ sudo scripts/tracer.sh --ftrace sched -o trace_output \
-       -t "helpers/ss/ss_sampler.sh -o ss.raw -p 1" \
-       -t "helpers/netstat/netstat_sampler.sh -o netstat.raw -p 1" \
-       "sleep 5"
-   ```
-
-2. **Convert raw to general_counter.** Each parser reads one raw file and
-   writes counter files into the output directory:
-
-   ```
-   $ helpers/ss/ss_parser.py -i ss.raw -o trace_output
-   $ helpers/netstat/netstat_parser.py -i netstat.raw -o trace_output
-   $ parser/main.py trace_output --counter 'netstat.counter' --counter 'ss_*.counter'
-   ```
-
-### Interrupt sampling
-
-Interrupt activity is collected the same two-step way. The sampler periodically
-snapshots `/proc/interrupts`; the parser sums each IRQ's per-CPU counts into a
-single `interrupts.counter`. The counts are cumulative since boot, so on the
-Perfetto timeline the slope of each track is the interrupt rate.
-
-This is complementary to the ftrace `irq` events (`tracer.sh --ftrace irq`): ftrace gives
-per-interrupt entry/exit slices, while this gives a cheap, always-on count per
-IRQ device that lines up with every other counter on the timeline.
-
-1. **Sample raw snapshots.**
-
-   ```
-   $ sudo scripts/tracer.sh --ftrace sched -o trace_output \
-       -t "helpers/interrupts/interrupts_sampler.sh -o interrupts.raw -p 1" \
-       "sleep 5"
-   ```
-
-2. **Convert raw to general_counter.**
-
-   ```
-   $ helpers/interrupts/interrupts_parser.py -i interrupts.raw -o trace_output
-   $ parser/main.py trace_output --counter 'interrupts.counter'
-   ```
-
-### Block device I/O sampling
-
-Per-device throughput (bytes/sec) and IOPS (ops/sec) are derived from
-`/proc/diskstats` in the same two-step shape.
-
-1. **Sample raw snapshots.** The sampler dumps `/proc/diskstats` at every
-   period:
-
-   ```
-   $ sudo scripts/tracer.sh --ftrace sched -o trace_output \
-       -t "helpers/diskstats/diskstats_sampler.sh -o trace_output/diskstats.raw -p 1" \
-       "sleep 5"
-   ```
-
-2. **Convert raw to general_counter.** The parser computes per-interval
-   deltas and writes one counter file per device. Use `-d` (repeatable) to
-   restrict output to specific devices; omit it to include every device that
-   showed activity during the trace:
-
-   ```
-   $ helpers/diskstats/diskstats_parser.py -i trace_output/diskstats.raw \
-       -o trace_output -d nvme0n1 -d sda
-   $ parser/main.py trace_output --counter 'diskstats_*.counter'
-   ```
-
-   Each output file has columns `read_bps, write_bps, read_iops, write_iops`.
+```
+$ scripts/tracer.sh -t './my_sampler.sh > $OUTPUT/my.counter' "sleep 5"
+```
 
 ## Kprobe call-count counters
 
@@ -212,23 +148,9 @@ Repeat the option or pass a comma-separated list to probe several symbols at
 once:
 
 ```
-$ sudo scripts/tracer.sh --ftrace sched -o trace_output \
+$ scripts/tracer.sh --ftrace sched -o trace_output \
     --probe arm_smmu_atc_inv_domain,__arm_smmu_tlb_inv_range \
     "sleep 5"
-$ parser/main.py trace_output --counter 'probe.counter'
-```
-
-The same flow can be driven manually if you want to compose your own
-pipeline — hand the sampler to `tracer.sh -t` and run the parser by hand.
-The warmup trim still happens in `parser/main.py` via `<output>/start_ts`:
-
-```
-$ sudo scripts/tracer.sh --ftrace sched -o trace_output \
-    -t "helpers/probe/probe_sampler.sh -o trace_output/probe.raw -p 1 \
-        -f arm_smmu_atc_inv_domain -f __arm_smmu_tlb_inv_range" \
-    "sleep 5"
-$ helpers/probe/probe_parser.py -i trace_output/probe.raw -o trace_output
-$ parser/main.py trace_output --counter 'probe.counter'
 ```
 
 Under the hood this writes `p:<sanitized_name> <FUNC>` to

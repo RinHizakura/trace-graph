@@ -21,12 +21,6 @@ def get_args():
     parser.add_argument(
         "--output", default="trace.pftrace", help="the name of the output file"
     )
-    parser.add_argument(
-        "--counter",
-        action="append",
-        default=[],
-        metavar="PATTERN",
-    )
     args = parser.parse_args()
     return args
 
@@ -59,14 +53,7 @@ if __name__ == "__main__":
 
     ftrace_f = os.path.join(input_dir, FTRACE_FILE)
 
-    counter_fs = []
-    for pat in args.counter:
-        # Allow glob patterns relative to the input directory.
-        joined = pat if os.path.isabs(pat) else os.path.join(input_dir, pat)
-        matched = sorted(glob.glob(joined))
-        if not matched:
-            exit(f"Error: --counter pattern matched nothing: {pat}")
-        counter_fs.extend(matched)
+    counter_fs = sorted(glob.glob(os.path.join(glob.escape(input_dir), "*.counter")))
 
     if not os.path.exists(ftrace_f) and not counter_fs:
         exit(f"Error: no known log files found under {input_dir}")

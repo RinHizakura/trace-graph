@@ -78,15 +78,29 @@ function post_parse()
     done
 }
 
+# Run a command as the user who invoked sudo: the perfetto package usually lives
+# in their ~/.local or venv, and the trace file should belong to them.
+function as_user()
+{
+    if [[ -n "$SUDO_USER" ]]; then
+        sudo -u "$SUDO_USER" -H env PATH="${CALLER_PATH:-$PATH}" "$@"
+    else
+        "$@"
+    fi
+}
+
 function print_help()
 {
-    usage="$(basename "$0") [-h] [-o output] [-e event] [-p] [-t cmd] [--ftrace preset] [--tracer name] [--probe func] \n
+    usage="$(basename "$0") [-h] [-o output] [-e event] [-p] [-t cmd] [--ftrace preset] [--tracer name] [--probe func] cmd \n
+Record cmd and write trace.pftrace to the current directory. \n
 where:                                                 \n
     -h  show this help text                            \n
-    -o  specify the output directory (default /tmp/trace_log) \n
+    -o  specify the raw log directory (default /tmp/trace_log) \n
     -e  select the event for ftrace                    \n
     -p  trace only the run command and its childs' PID \n
     -t  run this tracer helper alongside the target command (repeatable) \n
+\n
+With no event, tracer or probe selected, --ftrace sched is used. \n
 \n
 convenience ftrace presets (named ftrace event groups, repeatable): \n
     --ftrace all       enable every ftrace event                   \n
@@ -167,6 +181,7 @@ add_probe()
     done
 }
 
+ORIG_ARGS=("$@")
 while getopts ":o:e:t:ph-:" opt
 do
     case $opt in
@@ -208,37 +223,45 @@ if [ "$CMD" == "" ]; then
 fi
 
 if [[ $EUID -ne 0 ]]; then
-    echo "This script must be run as root user."
+    exec sudo env CALLER_PATH="$PATH" "$SCRIPT_DIR/$(basename "$0")" "${ORIG_ARGS[@]}"
+fi
+
+# Check before recording, so a missing package doesn't surface only afterwards.
+if ! as_user python3 -c 'import perfetto'; then
+    echo "Error: Python package 'perfetto' not found, run: pip install perfetto" >&2
     exit 1
 fi
 
+# We are root: only replace a directory that an earlier run created.
+if [[ -e "$OUTPUT" && ! -e "$OUTPUT/start_ts" ]] &&
+   ! { [[ -d "$OUTPUT" ]] && [[ -z "$(ls -A "$OUTPUT")" ]]; }; then
+    echo "Error: $OUTPUT exists and is not a tracer.sh output directory, refusing to overwrite it" >&2
+    exit 1
+fi
 rm -rf "$OUTPUT"
 mkdir -p "$OUTPUT"
+# Mark the directory as ours now, so a failed run can still be overwritten.
+touch "$OUTPUT/start_ts"
 FTRACE_OUTPUT="$OUTPUT/ftrace.log"
 
 # Translate the convenience long options into a bundled sampler (run alongside
 # the target via the same -t machinery) plus a parse step run after it stops.
 POST_PARSE=()
-COUNTER_GLOBS=()
 if [[ $SAMPLE_SS -eq 1 ]]; then
     TRACERS+=("$HELPERS_DIR/ss/ss_sampler.sh -o $OUTPUT/ss.raw -p 1")
     POST_PARSE+=("$HELPERS_DIR/ss/ss_parser.py -i $OUTPUT/ss.raw -o $OUTPUT")
-    COUNTER_GLOBS+=("'ss_*.counter'")
 fi
 if [[ $SAMPLE_NETSTAT -eq 1 ]]; then
     TRACERS+=("$HELPERS_DIR/netstat/netstat_sampler.sh -o $OUTPUT/netstat.raw -p 1")
     POST_PARSE+=("$HELPERS_DIR/netstat/netstat_parser.py -i $OUTPUT/netstat.raw -o $OUTPUT")
-    COUNTER_GLOBS+=("'netstat.counter'")
 fi
 if [[ $SAMPLE_IRQ -eq 1 ]]; then
     TRACERS+=("$HELPERS_DIR/interrupts/interrupts_sampler.sh -o $OUTPUT/interrupts.raw -p 1")
     POST_PARSE+=("$HELPERS_DIR/interrupts/interrupts_parser.py -i $OUTPUT/interrupts.raw -o $OUTPUT")
-    COUNTER_GLOBS+=("'interrupts.counter'")
 fi
 if [[ $SAMPLE_DISKSTATS -eq 1 ]]; then
     TRACERS+=("$HELPERS_DIR/diskstats/diskstats_sampler.sh -o $OUTPUT/diskstats.raw -p 1")
     POST_PARSE+=("$HELPERS_DIR/diskstats/diskstats_parser.py -i $OUTPUT/diskstats.raw -o $OUTPUT")
-    COUNTER_GLOBS+=("'diskstats_*.counter'")
 fi
 if [[ ${#PROBE_LIST[@]} -gt 0 ]]; then
     probe_args=""
@@ -247,7 +270,10 @@ if [[ ${#PROBE_LIST[@]} -gt 0 ]]; then
     done
     TRACERS+=("$HELPERS_DIR/probe/probe_sampler.sh -o $OUTPUT/probe.raw -p 1$probe_args")
     POST_PARSE+=("$HELPERS_DIR/probe/probe_parser.py -i $OUTPUT/probe.raw -o $OUTPUT")
-    COUNTER_GLOBS+=("'probe.counter'")
+fi
+
+if [[ $ALL_EVENTS -eq 0 && ${#EVENT_LIST[@]} -eq 0 && ${#TRACERS[@]} -eq 0 ]]; then
+    add_ftrace_preset sched
 fi
 
 FTRACE=0
@@ -352,11 +378,10 @@ fi
 
 post_parse
 
-echo "Done. Please find $OUTPUT for the trace log."
+echo "Raw logs: $OUTPUT"
 
-counter_args=""
-for glob in "${COUNTER_GLOBS[@]}"; do
-    counter_args+=" --counter $glob"
-done
-echo "To plot in the Perfetto trace viewer run:"
-echo "  parser/main.py $OUTPUT$counter_args --output trace.pftrace"
+if [[ -n "$SUDO_USER" ]]; then
+    chown -R "$SUDO_USER" "$OUTPUT"
+fi
+as_user "$SCRIPT_DIR/../parser/main.py" "$OUTPUT" --output trace.pftrace
+echo "Done. Open $PWD/trace.pftrace in https://ui.perfetto.dev/"
