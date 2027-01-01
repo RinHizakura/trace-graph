@@ -56,23 +56,6 @@ TRACEFS=/sys/kernel/tracing
 sanitize() { printf '%s' "$1" | tr -c '[:alnum:]_' '_'; }
 
 NAMES=()
-HEADER="@PROBES"
-for func in "${FUNCS[@]}"; do
-    name="$(sanitize "$func")_p$$"
-    NAMES+=("$name")
-    HEADER="$HEADER ${func}=${name}"
-    if ! printf 'p:%s %s\n' "$name" "$func" \
-            >> "$TRACEFS/kprobe_events" 2>/dev/null; then
-        echo "Error: failed to add kprobe for $func" >&2
-        exit 1
-    fi
-    echo 1 > "$TRACEFS/events/kprobes/${name}/enable"
-done
-
-mkdir -p "$(dirname "$OUT")"
-# Header records the func -> kprobe-event-name mapping the parser will need.
-echo "$HEADER" > "$OUT"
-
 cleanup()
 {
     for name in "${NAMES[@]}"; do
@@ -81,8 +64,26 @@ cleanup()
             >> "$TRACEFS/kprobe_events" 2>/dev/null || true
     done
 }
+# Set before registering, so a failing probe also removes the earlier ones.
 trap cleanup EXIT
 trap 'exit 0' INT TERM HUP
+
+HEADER="@PROBES"
+for func in "${FUNCS[@]}"; do
+    name="$(sanitize "$func")_p$$"
+    HEADER="$HEADER ${func}=${name}"
+    if ! printf 'p:%s %s\n' "$name" "$func" \
+            >> "$TRACEFS/kprobe_events" 2>/dev/null; then
+        echo "Error: failed to add kprobe for $func" >&2
+        exit 1
+    fi
+    NAMES+=("$name")
+    echo 1 > "$TRACEFS/events/kprobes/${name}/enable"
+done
+
+mkdir -p "$(dirname "$OUT")"
+# Header records the func -> kprobe-event-name mapping the parser will need.
+echo "$HEADER" > "$OUT"
 
 # Sample inline so kill on this script tears down the whole tree without
 # orphaning a sample-loop subshell or its sleep child.

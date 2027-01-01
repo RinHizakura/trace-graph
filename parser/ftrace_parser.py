@@ -79,7 +79,7 @@ def handle_cpu_idle_event(info):
 
 def handle_bio_start_event(info, cpu, duration, timestamp):
     d = _findall_first(
-        r"(\d+),(\d+) (\w+) (\d+) \((\w*)\) (\d+) \+ (\d+) [\w,]+ \[([\w/:-]+)\]",
+        r"(\d+),(\d+) (\w+) (\d+) \((\w*)\) (\d+) \+ (\d+) [\w,]+ \[(.+)\]$",
         info,
     )
     major, minor, rwbs, byte, cmd, sector, nr_sector, comm = (
@@ -94,7 +94,8 @@ def handle_bio_start_event(info, cpu, duration, timestamp):
     )
     key = f"{major}_{minor}_{sector}_{nr_sector}"
     data = f"Comm={comm}"
-    duration.entry(f"block_rq-{key}@{cpu}", (data, timestamp))
+    # No CPU in the key: a request often completes on another CPU.
+    duration.entry(f"block_rq-{key}", (data, timestamp))
 
 
 def handle_bio_end_event(info, cpu, duration, timestamp):
@@ -111,12 +112,12 @@ def handle_bio_end_event(info, cpu, duration, timestamp):
         int(d[6]),
     )
     key = f"{major}_{minor}_{sector}_{nr_sector}"
-    exit_info = duration.exit(f"block_rq-{key}@{cpu}", timestamp)
+    exit_info = duration.exit(f"block_rq-{key}", timestamp)
     return exit_info
 
 
 def handle_irq_handler_start_event(info, cpu, duration, timestamp):
-    d = _findall_first(r"irq=(\d+) name=([\w.]+)", info)
+    d = _findall_first(r"irq=(\d+) name=(.+)", info)
     key, data = int(d[0]), d[1]
     duration.entry(f"irq_handler-{key}@{cpu}", (data, timestamp))
 
@@ -164,9 +165,19 @@ def parse_ftrace(trace, file, start_ts=None):
     # Record the max CPU number during parsing of the ftrace event
     cpu_max = 0
     duration = DurationTracker()
+    bio_lane_ends = {}  # cpu -> end time of the last slice in each lane
+    timestamp = None
 
     for line in file:
         sample = line.strip()
+
+        written = re.match(r"# entries-in-buffer/entries-written: (\d+)/(\d+)", sample)
+        if written and int(written[1]) < int(written[2]):
+            print(
+                f"[WARN] ftrace buffer overflowed: only the last {written[1]} of "
+                f"{written[2]} events were kept. Record fewer events, or raise "
+                "/sys/kernel/tracing/buffer_size_kb"
+            )
 
         items = re.findall(regex, sample)
         if not items:
@@ -233,9 +244,18 @@ def parse_ftrace(trace, file, start_ts=None):
             continue
 
         if event in cpu_track_events:
-            track_key = f"{event}/CPU{cpu}"
+            track_name = f"CPU{cpu}"
+            if event == "block_rq" and exit_info:
+                # Requests overlap, but slices on one track must nest. They come
+                # in end order, so a lane is free once its last slice has ended.
+                start = exit_info[1]
+                ends = bio_lane_ends.setdefault(cpu, [])
+                lane = next((i for i, end in enumerate(ends) if end <= start), len(ends))
+                ends[lane:lane + 1] = [timestamp]
+                if lane:
+                    track_name += f" #{lane + 1}"
             track_uuid = trace.make_track(
-                track_key, name=f"CPU{cpu}", parent_key=event
+                f"{event}/{track_name}", name=track_name, parent_key=event
             )
         else:
             track_key = f"thread:{process_id}"
@@ -254,4 +274,17 @@ def parse_ftrace(trace, file, start_ts=None):
             )
             trace.add_counter_event(counter_uuid, timestamp, value)
         else:
-            trace.add_instant_event(track_uuid, name, timestamp, info)
+            trace.add_instant_event(track_uuid, event, timestamp, info)
+
+    # Tasks still on a CPU when the trace ended have no switch-out event.
+    running = {}
+    for key, data in duration.data.items():
+        if key.startswith("sched-"):
+            running[key.rpartition("@")[2]] = data
+    for cpu, (task, start) in running.items():
+        track_uuid = trace.make_track(
+            f"sched_switch/CPU{cpu}", name=f"CPU{cpu}", parent_key="sched_switch"
+        )
+        trace.add_complete_event(
+            track_uuid, task, start, timestamp - start, "still running at trace end"
+        )

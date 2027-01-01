@@ -53,6 +53,7 @@ function ftrace_sampler()
             ;;
         stop)
             echo 0 > $SYSFS_TRACE/tracing_on
+            echo 0 > $SYSFS_TRACE/events/enable
 
             # Output result
             cat $SYSFS_TRACE/trace > $FTRACE_OUTPUT
@@ -60,10 +61,30 @@ function ftrace_sampler()
             # Cleanup the change of ftrace
             echo > $SYSFS_TRACE/set_event_pid
             echo nop > $SYSFS_TRACE/current_tracer
-            echo 0 > $SYSFS_TRACE/events/enable
             echo local > $SYSFS_TRACE/trace_clock
             ;;
     esac
+}
+
+# Stop whatever is still running. Also the EXIT trap, so that no error or signal
+# leaves the target, a sampler or ftrace active.
+function stop_recording()
+{
+    trap - EXIT
+    if [[ -n "$CPID" ]]; then
+        # SIGKILL: the target may still be SIGSTOP'd, which would queue SIGTERM.
+        kill -KILL "$CPID" 2>/dev/null || true
+    fi
+    for pid in "${TRACER_PIDS[@]}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    for pid in "${TRACER_PIDS[@]}"; do
+        wait "$pid" 2>/dev/null || true
+    done
+    if [[ $FTRACE -eq 1 ]]; then
+        ftrace_sampler stop
+        echo "ftrace sampler stopped. Output: $FTRACE_OUTPUT"
+    fi
 }
 
 # Run all the post-cmd reductions: convert each bundled sampler's raw file
@@ -283,6 +304,9 @@ else
     echo "No event is selected for ftrace, will skip ftrace part."
 fi
 
+CPID=
+TRACER_PIDS=()
+trap stop_recording EXIT
 if [[ $FTRACE -eq 1 ]]; then
     ftrace_sampler setup
 fi
@@ -293,7 +317,12 @@ fi
 # that SIGSTOPs itself just before exec'ing $CMD so we get the cmd's real
 # PID into $CPID (exec keeps the PID) and have a precise moment to write
 # the ftrace pid filter and capture START_TS. SIGCONT releases it.
-(exec bash -c 'kill -STOP $$; exec "$@"' _ $CMD) &
+#
+# Ctrl-C ends the target, not this script, so the trace is still produced. Bash
+# makes background jobs ignore SIGINT, hence --default-signal.
+trap : INT
+trap 'kill -TERM "$CPID" 2>/dev/null' TERM
+(exec env --default-signal=INT bash -c 'kill -STOP $$; exec "$@"' _ $CMD) &
 CPID=$!
 
 # Wait until the child is actually stopped so set_event_pid is written
@@ -309,7 +338,6 @@ if [[ $FTRACE -eq 1 ]]; then
     ftrace_sampler start $CPID
 fi
 
-TRACER_PIDS=()
 for tracer in "${TRACERS[@]}"; do
     # Background inside eval so the cmd runs as a direct child of this shell.
     # `eval "$tracer" &` would fork a subshell first; $! would then be the
@@ -329,14 +357,6 @@ if [[ ${#TRACER_PIDS[@]} -gt 0 ]]; then
         pid=${TRACER_PIDS[$i]}
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "Error: tracer '${TRACERS[$i]}' exited during startup" >&2
-            for p in "${TRACER_PIDS[@]}"; do
-                kill "$p" 2>/dev/null || true
-            done
-            # $CPID is SIGSTOP'd until release; SIGTERM would be queued, so use SIGKILL.
-            kill -KILL "$CPID" 2>/dev/null || true
-            if [[ $FTRACE -eq 1 ]]; then
-                ftrace_sampler stop
-            fi
             exit 1
         fi
     done
@@ -350,31 +370,22 @@ fi
 START_TS=$(awk '{print $1}' /proc/uptime)
 echo "$START_TS" > "$OUTPUT/start_ts"
 kill -CONT "$CPID"
-echo "Command released at @TS=$START_TS"
+echo "Command released at @TS=$START_TS, press Ctrl-C to stop it early"
 
 # Stop error exit temporary to make sure we can get the return code of the command
 set +e
-wait $CPID
-ret=$?
+while :; do
+    wait "$CPID"
+    ret=$?
+    # A trapped signal interrupts wait while the command is still running.
+    kill -0 "$CPID" 2>/dev/null || break
+done
 set -e
+CPID=
 echo "Command '$CMD' finished. Return code: $ret"
 
-for pid in "${TRACER_PIDS[@]}"; do
-    kill "$pid" 2>/dev/null || true
-done
-for pid in "${TRACER_PIDS[@]}"; do
-    wait "$pid" 2>/dev/null || true
-done
-if [[ ${#TRACER_PIDS[@]} -gt 0 ]]; then
-    echo "Tracers stopped."
-fi
-
-# Dump the ftrace buffer to $FTRACE_OUTPUT before post-parsing so post_parse
-# can prune its warmup tail alongside the bundled counter conversions.
-if [[ $FTRACE -eq 1 ]]; then
-    ftrace_sampler stop
-    echo "ftrace sampler stopped. Output: $FTRACE_OUTPUT"
-fi
+stop_recording
+trap - INT TERM
 
 post_parse
 

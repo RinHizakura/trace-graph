@@ -32,7 +32,8 @@ Run `open_trace.py` there, then use either way to reach it from your own browser
 ### Target command
 
 `tracer.sh` calls `sudo` itself, and the target command also runs as root. Put
-commands that need pipes or quoting in a script.
+commands that need pipes or quoting in a script. Press Ctrl-C to stop it early;
+the trace is still written.
 
 ## Choosing what to record
 
