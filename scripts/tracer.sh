@@ -46,7 +46,16 @@ function ftrace_sampler()
             local cpid=$2
             # Extra setting to focus on the process from the command
             if [[ $PID -eq 1 ]]; then
-                # Add child pid to filter to start tracing it
+                # The filter takes global PIDs, which differ from ours inside WSL or
+                # a container, so look up the one ftrace logged for the marker.
+                cpid=$(sed -n 's/.*-\([0-9][0-9]*\) .*: trace-graph-target$/\1/p' $SYSFS_TRACE/trace)
+                if [[ -z "$cpid" ]]; then
+                    # An empty filter would record every process.
+                    echo "Error: -p could not find the PID of the command in ftrace" >&2
+                    exit 1
+                fi
+                echo 0 > $SYSFS_TRACE/tracing_on
+                echo > $SYSFS_TRACE/trace
                 echo $cpid > $SYSFS_TRACE/set_event_pid
             fi
             echo 1 > $SYSFS_TRACE/tracing_on
@@ -89,6 +98,8 @@ function stop_recording()
     trap - EXIT
     if [[ -n "$CPID" ]]; then
         # SIGKILL: the target may still be SIGSTOP'd, which would queue SIGTERM.
+        # Its children too, as a pipeline runs in those.
+        pkill -KILL -P "$CPID" 2>/dev/null || true
         kill -KILL "$CPID" 2>/dev/null || true
     fi
     for pid in "${TRACER_PIDS[@]}"; do
@@ -153,7 +164,7 @@ convenience bundled tracers (run a helper and convert it to a counter, repeatabl
     --tracer diskstats   sample /proc/diskstats            \n
 \n
 kprobe call counters (one column per function in probe.counter, repeatable): \n
-    --probe FUNC         add a kprobe on kernel symbol FUNC and emit its hit count \n
+    --probe FUNC         add a kprobe on kernel symbol FUNC and emit its calls per second \n
 \n
 Use -e for any raw ftrace event and -t for any custom helper; the long options above are shorthand for the bundled ones."
 
@@ -253,6 +264,12 @@ done
 
 shift $(($OPTIND - 1))
 CMD=$*
+# One argument is a shell command line; several are a command and its arguments.
+if [[ $# -eq 1 ]]; then
+    TARGET=(bash -c "$1")
+else
+    TARGET=("$@")
+fi
 
 if [ "$CMD" == "" ]; then
     print_help
@@ -318,15 +335,21 @@ fi
 # Start tracers BEFORE the target command so the kernel-side setup (kprobe
 # registration, file opens, ...) is complete and we know they're healthy
 # before any cmd output is sampled. The command is launched in a subshell
-# that SIGSTOPs itself just before exec'ing $CMD so we get the cmd's real
+# that SIGSTOPs itself just before exec'ing $TARGET so we get the cmd's real
 # PID into $CPID (exec keeps the PID) and have a precise moment to write
 # the ftrace pid filter and capture START_TS. SIGCONT releases it.
 #
 # Ctrl-C ends the target, not this script, so the trace is still produced. Bash
 # makes background jobs ignore SIGINT, hence --default-signal.
 trap : INT
-trap 'kill -TERM "$CPID" 2>/dev/null' TERM
-(exec env --default-signal=INT bash -c 'kill -STOP $$; exec "$@"' _ $CMD) &
+trap 'pkill -TERM -P "$CPID"; kill -TERM "$CPID" 2>/dev/null' TERM
+MARKER=/dev/null
+if [[ $FTRACE -eq 1 && $PID -eq 1 ]]; then
+    MARKER=$SYSFS_TRACE/trace_marker
+    echo 1 > $SYSFS_TRACE/tracing_on
+fi
+(exec env --default-signal=INT bash -c \
+    'echo trace-graph-target > "$0"; kill -STOP $$; exec "$@"' "$MARKER" "${TARGET[@]}") &
 CPID=$!
 
 # Wait until the child is actually stopped so set_event_pid is written
@@ -399,6 +422,13 @@ if [[ -n "$SUDO_USER" ]]; then
     chown -R "$SUDO_USER" "$OUTPUT"
 fi
 as_user "$SCRIPT_DIR/../parser/main.py" "$OUTPUT" --output trace.pftrace
+for name in "${!BUNDLED[@]}" ${PROBE_LIST:+probe}; do
+    if ! awk -v start="$START_TS" '$1 == "@TS" && $2 >= start { n++ } END { exit !n }' \
+            "$OUTPUT/$name.raw"; then
+        echo "[WARN] $name is missing from the trace: it is sampled once per second" \
+             "and the command ended before that. Record for longer."
+    fi
+done
 echo "Done. Trace: $PWD/trace.pftrace"
 echo "To view it in Perfetto UI run:"
 echo "  $SCRIPT_DIR/open_trace.py trace.pftrace"

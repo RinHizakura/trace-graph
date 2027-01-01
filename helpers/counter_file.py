@@ -123,7 +123,25 @@ class CounterFile:
                 keep.append(i)
         return keep
 
-    def flush(self, drop_inactive=False):
+    def _rates(self, gauges):
+        """Rows with each cumulative count turned into its per-second rate since
+        the previous sample. Columns in ``gauges`` are not counts: kept as is."""
+        rates = []
+        for (prev_ts, prev), (ts, row) in zip(self.rows, self.rows[1:]):
+            dt = float(ts) - float(prev_ts)
+            out = []
+            for i, cell in enumerate(row):
+                if self.columns[i] in gauges:
+                    out.append(cell)
+                    continue
+                before = prev[i] if i < len(prev) else ""
+                delta = int(cell) - int(before) if cell and before else -1
+                # Blank if unknown: no previous sample, or the count was reset.
+                out.append(f"{delta / dt:.2f}" if delta >= 0 and dt > 0 else "")
+            rates.append((ts, out))
+        return rates
+
+    def flush(self, drop_inactive=False, rate=False, gauges=()):
         if not self.columns or not self.rows:
             return
         if drop_inactive:
@@ -133,9 +151,15 @@ class CounterFile:
         else:
             keep = list(range(len(self.columns)))
         ncols = len(self.columns)
+        rows, names = self.rows, self.columns
+        if rate:
+            rows = self._rates(gauges)
+            if not rows:
+                return
+            names = [n if n in gauges else f"{n}/s" for n in names]
         with open(self.path, "w") as f:
-            f.write("# " + ",".join(self.columns[i] for i in keep) + "\n")
-            for ts, row in self.rows:
+            f.write("# " + ",".join(names[i] for i in keep) + "\n")
+            for ts, row in rows:
                 # Dynamic-mode rows from before later columns appeared are
                 # short; pad so column indices line up.
                 if len(row) < ncols:

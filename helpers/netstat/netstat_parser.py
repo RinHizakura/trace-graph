@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Convert netstat.raw (@TS-framed /proc/net/netstat snapshots) into a single
 general_counter file named ``netstat.counter`` inside the output directory.
+Counts become per-second rates.
 """
 
 import argparse
@@ -48,7 +49,8 @@ def main():
             pairs = _parse_netstat_block(lines)
             if pairs:
                 cf.write(ts, pairs)
-    cf.flush()
+    # The only entry that is a current value rather than a count.
+    cf.flush(rate=True, gauges={"MPTcpExt.MPCurrEstab"})
 
 
 if __name__ == "__main__":

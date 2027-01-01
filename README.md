@@ -31,9 +31,9 @@ Run `open_trace.py` there, then use either way to reach it from your own browser
 
 ### Target command
 
-`tracer.sh` calls `sudo` itself, and the target command also runs as root. Put
-commands that need pipes or quoting in a script. Press Ctrl-C to stop it early;
-the trace is still written.
+`tracer.sh` calls `sudo` itself, and the target command also runs as root.
+Pipes and quotes work, as in `"dd if=/dev/zero bs=1M count=100 | sha256sum"`.
+Press Ctrl-C to stop it early; the trace is still written.
 
 ## Choosing what to record
 
@@ -53,10 +53,10 @@ comma-separated lists. With none of them, `--ftrace sched` is used.
 | `--ftrace all`     | Every kernel event (large traces)                              |
 | `-e EVENT`         | One ftrace event, e.g. `-e sched/sched_switch`                 |
 | `--tracer ss`      | TCP socket stats                                               |
-| `--tracer netstat` | `/proc/net/netstat`                                            |
-| `--tracer interrupts` | Count per IRQ (slope = interrupt rate)                      |
+| `--tracer netstat` | `/proc/net/netstat`, as events per second                      |
+| `--tracer interrupts` | Interrupts per second for each IRQ                          |
 | `--tracer diskstats`  | Throughput and IOPS per block device                        |
-| `--probe FUNC`     | Call count of a kernel function via kprobe (slope = call rate) |
+| `--probe FUNC`     | Calls per second of a kernel function, via kprobe              |
 | `-t CMD`           | Your own sampler, see below                                    |
 
 Other options:

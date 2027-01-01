@@ -4,8 +4,7 @@ general_counter file named ``interrupts.counter`` inside the output directory.
 
 Each row of /proc/interrupts is one IRQ line: a label, one cumulative count per
 CPU, and (for numbered IRQs) a chip/device description. Counts are summed across
-CPUs so every IRQ becomes a single counter track; on the Perfetto timeline the
-slope of the cumulative count is the interrupt rate.
+CPUs so every IRQ becomes a single counter track of its interrupts per second.
 """
 
 import argparse
@@ -76,7 +75,7 @@ def main():
             if pairs:
                 cf.write(ts, pairs)
     # Drop IRQ lines that never fired during the trace window.
-    cf.flush(drop_inactive=True)
+    cf.flush(drop_inactive=True, rate=True)
 
 
 if __name__ == "__main__":

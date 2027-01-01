@@ -4,9 +4,8 @@ general_counter file named ``probe.counter`` inside the output directory.
 
 Each row of kprobe_profile is one kprobe event: ``<name>  <hits>  <misses>``.
 The parser keeps only the names listed in the ``@PROBES`` header line emitted
-by probe_sampler.sh, and writes one column per probe carrying the cumulative
-hit count. On the Perfetto timeline the slope of each track is the call rate
-of the probed function.
+by probe_sampler.sh, and writes one column per probe carrying the calls per
+second of the probed function.
 """
 
 import argparse
@@ -64,7 +63,7 @@ def main():
             pairs = _parse_kprobe_profile(lines, name2func)
             if pairs:
                 cf.write(ts, pairs)
-    cf.flush()
+    cf.flush(rate=True)
 
 
 if __name__ == "__main__":
