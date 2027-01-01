@@ -11,7 +11,19 @@ from ftrace_parser import (
     handle_nvme_complete_event,
     handle_irq_start_event,
     handle_irq_end_event,
+    parse_ftrace,
 )
+
+
+class FakeTrace:
+    def __init__(self):
+        self.instants = []
+
+    def make_track(self, key, name=None, **kwargs):
+        return name
+
+    def add_instant_event(self, track, name, timestamp, info):
+        self.instants.append((track, name, timestamp))
 
 
 def test_sched_switch():
@@ -110,6 +122,17 @@ def test_dmesg():
     assert parse_dmesg_line(" SUBSYSTEM=pci\n") is None
 
 
+def test_task_names():
+    # any character may appear in a task name, also "-<digits>"
+    names = ["GC Thread#0", "foo+", "a@b", "tokio,w", "x-12", "<idle>"]
+    trace = FakeTrace()
+    parse_ftrace(
+        trace,
+        [f"  {n}-77  (     77) [000] d..1. 1.000000: some_event: x=1" for n in names],
+    )
+    assert [name for _, name, _ in trace.instants] == names, trace.instants
+
+
 if __name__ == "__main__":
     test_sched_switch()
     test_cpu_idle()
@@ -118,4 +141,5 @@ if __name__ == "__main__":
     test_irq_handler()
     test_softirq()
     test_dmesg()
+    test_task_names()
     print("ok")

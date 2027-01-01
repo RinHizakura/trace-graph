@@ -150,8 +150,9 @@ def parse_ftrace(trace, file, start_ts=None):
     # ``start_ts`` (seconds, boot clock — matches /proc/uptime and tracer.sh's
     # $OUTPUT/start_ts) drops events from the pre-command warmup window so the
     # ftrace timeline starts at the same moment as the counter tracks.
-    name = r"[\w<>\-.:/() ]"
-    regex = rf"({name}+)-(\d+)\s+(\([\d -]+\))\s+\[(\d+)\]\s+([\w.]+)\s+(\d+\.\d+):\s+(\w+):\s(.+)"
+    regex = re.compile(
+        r"(.+?)-(\d+)\s+(\([\d -]+\))\s+\[(\d+)\]\s+([\w.]+)\s+(\d+\.\d+):\s+(\w+):\s(.+)"
+    )
 
     duration = DurationTracker()
     # Overlapping request slices (many commands in flight on one queue or
@@ -171,21 +172,20 @@ def parse_ftrace(trace, file, start_ts=None):
                 f"{written[2]} events were kept. Record fewer events or for less time"
             )
 
-        items = re.findall(regex, sample)
+        items = regex.match(sample)
         if not items:
             continue
 
-        items = items[0]
         # Define every field of the ftrace sample
         name, process_id, tgid, cpu, stat, time, event, info = (
-            items[0],
-            int(items[1]),
-            items[2],
-            int(items[3]),
-            items[4],
-            float(items[5]),
-            items[6],
+            items[1],
+            int(items[2]),
+            items[3],
+            int(items[4]),
+            items[5],
+            float(items[6]),
             items[7],
+            items[8],
         )
 
         if start_ts is not None and time < start_ts:

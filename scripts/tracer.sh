@@ -308,6 +308,13 @@ if ! as_user python3 -c 'import perfetto'; then
     exit 1
 fi
 
+OUT_FILE=.
+[[ -e trace.pftrace ]] && OUT_FILE=trace.pftrace
+if ! as_user test -w "$OUT_FILE"; then
+    echo "Error: cannot write $PWD/trace.pftrace, run from another directory" >&2
+    exit 1
+fi
+
 # We are root: only replace a directory that an earlier run created.
 if [[ -e "$OUTPUT" && ! -e "$OUTPUT/start_ts" ]] &&
    ! { [[ -d "$OUTPUT" ]] && [[ -z "$(ls -A "$OUTPUT")" ]]; }; then
@@ -330,7 +337,7 @@ done
 if [[ $SAMPLE_DMESG -eq 1 ]]; then
     # Not in RAW_NAMES: parser/main.py picks up $OUTPUT/dmesg.log directly,
     # like ftrace.log.
-    TRACERS+=("${HELPERS_DIR@Q}/dmesg/dmesg_sampler.sh -o ${OUTPUT@Q}/dmesg.log")
+    TRACERS+=("${HELPERS_DIR@Q}/dmesg/dmesg_sampler.py -o ${OUTPUT@Q}/dmesg.log")
 fi
 if [[ $SAMPLE_NVME -eq 1 ]]; then
     nvme_dev_args=""
@@ -375,7 +382,8 @@ fi
 # the ftrace pid filter and capture START_TS. SIGCONT releases it.
 #
 # Ctrl-C ends the target, not this script, so the trace is still produced. Bash
-# makes background jobs ignore SIGINT, hence --default-signal.
+# makes background jobs ignore SIGINT, hence --default-signal. The PATH of the
+# caller comes first, as sudo resets it and would miss their own programs.
 trap : INT
 trap 'pkill -TERM -P "$CPID"; kill -TERM "$CPID" 2>/dev/null' TERM
 MARKER=/dev/null
@@ -383,7 +391,7 @@ if [[ $FTRACE -eq 1 && $PID -eq 1 ]]; then
     MARKER=$SYSFS_TRACE/trace_marker
     echo 1 > $SYSFS_TRACE/tracing_on
 fi
-(exec env --default-signal=INT bash -c \
+(exec env --default-signal=INT PATH="${CALLER_PATH:+$CALLER_PATH:}$PATH" bash -c \
     'echo trace-graph-target > "$0"; kill -STOP $$; exec "$@"' "$MARKER" "${TARGET[@]}") &
 CPID=$!
 

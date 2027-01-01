@@ -2,7 +2,7 @@ import re
 
 
 def parse_dmesg_line(line):
-    """Parse one /dev/kmsg record: "pri,seq,usec_since_boot[,flags...];message".
+    """Parse one dmesg_sampler.py record: "pri,seq,usec_since_boot[,flags...];message".
 
     Returns (level, time_sec, message) or None for continuation/garbage lines
     (continuation lines start with a space).
@@ -16,9 +16,6 @@ def parse_dmesg_line(line):
 
 
 def parse_dmesg(trace, file, start_ts=None):
-    # ponytail: kmsg timestamps come from the printk clock, which does not
-    # advance during suspend; if the device suspends mid-trace they drift
-    # from the boot-clock timeline the rest of the tracks use.
     track_uuid = None
     for line in file:
         parsed = parse_dmesg_line(line)
