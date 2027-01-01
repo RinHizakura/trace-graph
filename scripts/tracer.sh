@@ -27,6 +27,10 @@ PROBE_LIST=()
 function enable_event()
 {
     EVENT=$1
+    if [[ ! -e $SYSFS_TRACE/events/$EVENT/enable ]]; then
+        echo "Error: this kernel has no ftrace event '$EVENT'" >&2
+        exit 1
+    fi
     echo write enable to $SYSFS_TRACE/events/$EVENT/enable
     echo 1 > $SYSFS_TRACE/events/$EVENT/enable
 }
@@ -44,8 +48,11 @@ function ftrace_sampler()
             echo 0 > $SYSFS_TRACE/tracing_on
 
             # Large per-CPU buffer so heavy event rates don't
-            # overwrite the ring buffer mid-trace.
-            echo 100000 > $SYSFS_TRACE/buffer_size_kb
+            # overwrite the ring buffer mid-trace, but at most a quarter of
+            # the available memory in total.
+            local kb
+            kb=$(awk -v cpus="$(nproc --all)" '/^MemAvailable/ { print int($2 / 4 / cpus) }' /proc/meminfo)
+            echo $((kb < 100000 ? kb : 100000)) > $SYSFS_TRACE/buffer_size_kb
 
             # Use the boot clock so ftrace timestamps line up with /proc/uptime
             # (the clock the samplers and START_TS use); the trace_clock write
@@ -129,14 +136,21 @@ function stop_recording()
         pkill -KILL -P "$CPID" 2>/dev/null || true
         kill -KILL "$CPID" 2>/dev/null || true
     fi
-    # Before the tracers stop: removing a kprobe clears the ftrace buffer.
-    if [[ $FTRACE -eq 1 ]]; then
-        ftrace_sampler stop || true
-        echo "ftrace sampler stopped. Output: $FTRACE_OUTPUT"
+    # Removing a kprobe clears the ftrace buffer, so the probe sampler may only
+    # exit once that is saved: while it is stopped, its SIGTERM stays pending.
+    if [[ -n "$PROBE_PID" ]]; then
+        kill -STOP "$PROBE_PID" 2>/dev/null || true
     fi
     for pid in "${TRACER_PIDS[@]}"; do
         kill "$pid" 2>/dev/null || true
     done
+    if [[ $FTRACE -eq 1 ]]; then
+        ftrace_sampler stop || true
+        echo "ftrace sampler stopped. Output: $FTRACE_OUTPUT"
+    fi
+    if [[ -n "$PROBE_PID" ]]; then
+        kill -CONT "$PROBE_PID" 2>/dev/null || true
+    fi
     for pid in "${TRACER_PIDS[@]}"; do
         wait "$pid" 2>/dev/null || true
     done
@@ -369,6 +383,7 @@ fi
 
 CPID=
 TRACER_PIDS=()
+PROBE_PID=
 trap stop_recording EXIT
 if [[ $FTRACE -eq 1 ]]; then
     ftrace_sampler setup
@@ -416,6 +431,9 @@ for tracer in "${TRACERS[@]}"; do
     TRACER_PIDS+=($!)
     echo "Started tracer '$tracer' pid=${TRACER_PIDS[-1]}"
 done
+if [[ ${#PROBE_LIST[@]} -gt 0 ]]; then
+    PROBE_PID=${TRACER_PIDS[-1]}  # always added last
+fi
 
 # Give tracers a moment to finish their setup phase, then verify each one is
 # still alive. A tracer that died during setup (e.g. kprobe registration
