@@ -384,4 +384,6 @@ if [[ -n "$SUDO_USER" ]]; then
     chown -R "$SUDO_USER" "$OUTPUT"
 fi
 as_user "$SCRIPT_DIR/../parser/main.py" "$OUTPUT" --output trace.pftrace
-echo "Done. Open $PWD/trace.pftrace in https://ui.perfetto.dev/"
+echo "Done. Trace: $PWD/trace.pftrace"
+echo "To view it in Perfetto UI run:"
+echo "  $SCRIPT_DIR/open_trace.py trace.pftrace"

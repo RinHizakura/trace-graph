@@ -8,9 +8,28 @@ one timeline in [Perfetto UI](https://ui.perfetto.dev/).
 ```
 $ pip install perfetto
 $ scripts/tracer.sh "sleep 5"
+$ scripts/open_trace.py
 ```
 
-Open the resulting `./trace.pftrace` in [Perfetto UI](https://ui.perfetto.dev/).
+`tracer.sh` writes `./trace.pftrace`. `open_trace.py [FILE]` opens it in Perfetto UI
+by serving it once from `127.0.0.1:9001`; you can also drag the file into the page.
+
+### Trace on a remote machine
+
+Run `open_trace.py` there, then use either way to reach it from your own browser:
+
+- **SSH tunnel** (encrypted, nothing exposed): run
+  `ssh -L 9001:127.0.0.1:9001 <remote host>` on your own machine and visit the
+  URL that `open_trace.py` prints.
+- **Direct IP** (trusted networks only): pass the remote machine's own IP, visit
+  the printed URL, click *Open in Perfetto* and accept the prompt. Until it is
+  downloaded, anyone who can reach that IP can fetch the trace, unencrypted.
+
+  ```
+  $ scripts/open_trace.py --host 192.168.1.50
+  ```
+
+### Target command
 
 `tracer.sh` calls `sudo` itself, and the target command also runs as root. Put
 commands that need pipes or quoting in a script.
