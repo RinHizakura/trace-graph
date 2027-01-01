@@ -9,21 +9,17 @@ consecutive samples:
     read_bps, write_bps, read_iops, write_iops
 """
 
-import argparse
 import os
-import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from counter_file import CounterFile, iter_ts_samples
+from counter_file import CounterFile, iter_ts_samples, parse_args, sanitize
 
 
 # Linux always reports diskstats sectors as 512 bytes, regardless of the
 # device's physical sector size.
 _SECTOR_BYTES = 512
-
-_FNAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
 
 
 def _parse_diskstats_block(lines):
@@ -49,10 +45,6 @@ def _parse_diskstats_block(lines):
     return devs
 
 
-def _sanitize(name):
-    return _FNAME_SAFE_RE.sub("_", name)
-
-
 def _format_rate(numerator, dt):
     if dt <= 0:
         return 0.0
@@ -60,19 +52,7 @@ def _format_rate(numerator, dt):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True,
-                    help="raw diskstats samples recorded by tracer.sh")
-    ap.add_argument("-o", "--output-dir", required=True,
-                    help="directory to write diskstats_<device>.counter files into")
-    ap.add_argument("-d", "--device", action="append", default=[],
-                    help="device name to include (repeatable). "
-                         "If omitted, all devices with non-zero activity are included.")
-    args = ap.parse_args()
-
-    os.makedirs(args.output_dir, exist_ok=True)
-    wanted = set(args.device) if args.device else None
-
+    args = parse_args()
     columns = ["read_bps", "write_bps", "read_iops", "write_iops"]
     files = {}
     prev_ts = None
@@ -89,8 +69,6 @@ def main():
             if prev_ts is not None:
                 dt = ts - prev_ts
                 for dev, cur in stats.items():
-                    if wanted is not None and dev not in wanted:
-                        continue
                     prev = prev_stats.get(dev)
                     if prev is None:
                         continue
@@ -101,14 +79,13 @@ def main():
                     # Skip counter resets (negative deltas).
                     if min(d_reads, d_read_sectors, d_writes, d_write_sectors) < 0:
                         continue
-                    if wanted is None and d_reads == 0 and d_writes == 0 \
-                            and dev not in files:
+                    if d_reads == 0 and d_writes == 0 and dev not in files:
                         # Avoid creating files for devices that never moved
                         # during the trace window (e.g. idle loop devices).
                         continue
                     cf = files.get(dev)
                     if cf is None:
-                        fname = f"diskstats_{_sanitize(dev)}.counter"
+                        fname = f"diskstats_{sanitize(dev)}.counter"
                         cf = CounterFile(os.path.join(args.output_dir, fname),
                                          columns=columns)
                         files[dev] = cf

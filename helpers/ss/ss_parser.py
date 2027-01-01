@@ -4,19 +4,17 @@ per observed TCP connection, named ``ss_<local>-<peer>.counter`` inside the
 output directory.
 """
 
-import argparse
 import os
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from counter_file import CounterFile, iter_ts_samples
+from counter_file import CounterFile, iter_ts_samples, parse_args, sanitize
 
 
 _SS_NUM_RE = re.compile(r"^([-+]?\d+(?:\.\d+)?)([A-Za-z%]*)$")
 _SS_PAIRED_KEYS = {"send", "pacing_rate", "delivery_rate"}
-_FNAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.:%\-\[\]]+")
 
 
 def _parse_ss_number(s):
@@ -73,24 +71,15 @@ def _parse_ss_block(lines):
     return conns
 
 
-def _sanitize(name):
-    return _FNAME_SAFE_RE.sub("_", name)
-
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True, help="raw ss samples recorded by tracer.sh")
-    ap.add_argument("-o", "--output-dir", required=True, help="directory to write ss_<conn>.counter files into")
-    args = ap.parse_args()
-
-    os.makedirs(args.output_dir, exist_ok=True)
+    args = parse_args()
     files = {}
     with open(args.input) as f:
         for ts, lines in iter_ts_samples(f):
             for conn_key, pairs in _parse_ss_block(lines).items():
                 cf = files.get(conn_key)
                 if cf is None:
-                    fname = f"ss_{_sanitize(conn_key)}.counter"
+                    fname = f"ss_{sanitize(conn_key)}.counter"
                     cf = CounterFile(os.path.join(args.output_dir, fname))
                     files[conn_key] = cf
                 if pairs:

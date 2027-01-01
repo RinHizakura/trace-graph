@@ -7,21 +7,12 @@ CPU, and (for numbered IRQs) a chip/device description. Counts are summed across
 CPUs so every IRQ becomes a single counter track of its interrupts per second.
 """
 
-import argparse
 import os
-import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from counter_file import CounterFile, iter_ts_samples
-
-
-_FNAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.:%\-]+")
-
-
-def _sanitize(name):
-    return _FNAME_SAFE_RE.sub("_", name)
+from counter_file import CounterFile, iter_ts_samples, parse_args, sanitize
 
 
 def _parse_interrupts_block(lines):
@@ -54,20 +45,15 @@ def _parse_interrupts_block(lines):
 
         desc = parts[idx:]
         if label.isdigit() and desc:
-            name = f"{label}_{_sanitize(desc[-1])}"
+            name = f"{label}_{sanitize(desc[-1])}"
         else:
-            name = _sanitize(label)
+            name = sanitize(label)
         pairs.append((name, total))
     return pairs
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True, help="raw interrupts samples recorded by tracer.sh")
-    ap.add_argument("-o", "--output-dir", required=True, help="directory to write interrupts.counter into")
-    args = ap.parse_args()
-
-    os.makedirs(args.output_dir, exist_ok=True)
+    args = parse_args()
     cf = CounterFile(os.path.join(args.output_dir, "interrupts.counter"))
     with open(args.input) as f:
         for ts, lines in iter_ts_samples(f):

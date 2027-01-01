@@ -3,6 +3,23 @@ set -e
 
 SYSFS_TRACE=/sys/kernel/tracing
 [ -d $SYSFS_TRACE/events ] || SYSFS_TRACE=/sys/kernel/debug/tracing
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPERS_DIR="$SCRIPT_DIR/../helpers"
+
+OUTPUT="/tmp/trace_log"
+EVENT_LIST=()
+ALL_EVENTS=0
+PID=0
+TRACERS=()
+# What each bundled tracer samples; helpers/<name>/<name>_parser.py reads it.
+declare -A SAMPLE_CMD=(
+    [ss]="ss -tin"
+    [netstat]="cat /proc/net/netstat"
+    [interrupts]="cat /proc/interrupts"
+    [diskstats]="cat /proc/diskstats"
+)
+declare -A BUNDLED=()
+PROBE_LIST=()
 
 function enable_event()
 {
@@ -123,7 +140,7 @@ function post_parse()
 {
     for name in "${RAW_NAMES[@]}"; do
         echo "Parsing: $name"
-        "$HELPERS_DIR/$name/${name}_parser.py" -i "$OUTPUT/$name.raw" -o "$OUTPUT"
+        as_user "$HELPERS_DIR/$name/${name}_parser.py" -i "$OUTPUT/$name.raw" -o "$OUTPUT"
     done
 }
 
@@ -169,24 +186,7 @@ comma-separated lists. With none of them, --ftrace sched is used.
 EOF
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HELPERS_DIR="$SCRIPT_DIR/../helpers"
-
-OUTPUT="/tmp/trace_log"
-EVENT_LIST=()
-ALL_EVENTS=0
-PID=0
-TRACERS=()
-# What each bundled tracer samples; helpers/<name>/<name>_parser.py reads it.
-declare -A SAMPLE_CMD=(
-    [ss]="ss -tin"
-    [netstat]="cat /proc/net/netstat"
-    [interrupts]="cat /proc/interrupts"
-    [diskstats]="cat /proc/diskstats"
-)
-declare -A BUNDLED=()
-PROBE_LIST=()
-add_ftrace_preset()
+function add_ftrace_preset()
 {
     local IFS=','
     local item
@@ -204,7 +204,7 @@ add_ftrace_preset()
     done
 }
 
-add_bundled_tracer()
+function add_bundled_tracer()
 {
     local IFS=','
     local item
@@ -217,7 +217,7 @@ add_bundled_tracer()
     done
 }
 
-add_probe()
+function add_probe()
 {
     local IFS=','
     local item
@@ -412,13 +412,11 @@ echo "Command '$CMD' finished. Return code: $ret"
 stop_recording
 trap - INT TERM
 
-post_parse
-
-echo "Raw logs: $OUTPUT"
-
 if [[ -n "$SUDO_USER" ]]; then
     chown -R "$SUDO_USER" "$OUTPUT"
 fi
+post_parse
+echo "Raw logs: $OUTPUT"
 as_user "$SCRIPT_DIR/../parser/main.py" "$OUTPUT" --output trace.pftrace
 for name in "${RAW_NAMES[@]}"; do
     if ! awk -v start="$START_TS" '$1 == "@TS" && $2 >= start { n++ } END { exit !n }' \

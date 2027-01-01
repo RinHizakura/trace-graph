@@ -8,13 +8,12 @@ by probe_sampler.sh, and writes one column per probe carrying the calls per
 second of the probed function.
 """
 
-import argparse
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from counter_file import CounterFile, iter_ts_samples
+from counter_file import CounterFile, iter_ts_samples, parse_args
 
 
 def _parse_probes_header(line):
@@ -47,14 +46,7 @@ def _parse_kprobe_profile(lines, name2func):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True,
-                    help="raw probe samples produced by probe_sampler.sh")
-    ap.add_argument("-o", "--output-dir", required=True,
-                    help="directory to write probe.counter into")
-    args = ap.parse_args()
-
-    os.makedirs(args.output_dir, exist_ok=True)
+    args = parse_args()
     with open(args.input) as f:
         name2func = _parse_probes_header(f.readline())
         cf = CounterFile(os.path.join(args.output_dir, "probe.counter"))

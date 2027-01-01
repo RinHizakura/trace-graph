@@ -41,17 +41,10 @@ class DurationTracker:
 
 def handle_sched_switch_event(info, cpu, duration, timestamp):
     regex = (
-        r"prev_comm=(.+?) prev_pid=(-?\d+) prev_prio=\S+ prev_state=(\S+) "
-        r"==> next_comm=(.+?) next_pid=(-?\d+) next_prio=\S+"
+        r"prev_comm=(.+?) prev_pid=(\d+) prev_prio=\S+ prev_state=\S+ "
+        r"==> next_comm=(.+?) next_pid=(\d+) next_prio=\S+"
     )
-    sched = _findall_first(regex, info)
-    prev, prev_pid, prev_state, cur, cur_pid = (
-        sched[0],
-        int(sched[1]),
-        sched[2],
-        sched[3],
-        int(sched[4]),
-    )
+    prev, prev_pid, cur, cur_pid = _findall_first(regex, info)
 
     # Ignore the swapper thread
     if not "swapper" in cur:
@@ -74,80 +67,44 @@ def handle_cpu_idle_event(info):
 
 
 def handle_bio_start_event(info, cpu, duration, timestamp):
-    d = _findall_first(
-        r"(\d+),(\d+) (\w+) (\d+) \((\w*)\) (\d+) \+ (\d+) [\w,]+ \[(.+)\]$",
-        info,
+    *key, comm = _findall_first(
+        r"(\d+),(\d+) \w+ \d+ \(\w*\) (\d+) \+ (\d+) [\w,]+ \[(.+)\]$", info
     )
-    major, minor, rwbs, byte, cmd, sector, nr_sector, comm = (
-        int(d[0]),
-        int(d[1]),
-        d[2],
-        int(d[3]),
-        d[4],
-        int(d[5]),
-        int(d[6]),
-        d[7],
-    )
-    key = f"{major}_{minor}_{sector}_{nr_sector}"
-    data = f"Comm={comm}"
     # No CPU in the key: a request often completes on another CPU.
-    duration.entry(f"block_rq-{key}", (data, timestamp))
+    duration.entry(f"block_rq-{'_'.join(key)}", (f"Comm={comm}", timestamp))
 
 
 def handle_bio_end_event(info, cpu, duration, timestamp):
-    d = _findall_first(
-        r"(\d+),(\d+) (\w+) \((\w*)\) (\d+) \+ (\d+) [\w,]+ \[(\d+)\]", info
+    key = _findall_first(r"(\d+),(\d+) \w+ \(\w*\) (\d+) \+ (\d+) ", info)
+    return duration.exit(f"block_rq-{'_'.join(key)}", timestamp)
+
+
+def handle_irq_start_event(info, cpu, duration, timestamp):
+    """irq_handler_entry and softirq_entry"""
+    kind, number, irq, softirq = _findall_first(
+        r"^(irq|vec)=(\d+) (?:name=(.+)|\[action=(.+)\])", info
     )
-    major, minor, rwbs, cmd, sector, nr_sector, err = (
-        int(d[0]),
-        int(d[1]),
-        d[2],
-        d[3],
-        int(d[4]),
-        int(d[5]),
-        int(d[6]),
-    )
-    key = f"{major}_{minor}_{sector}_{nr_sector}"
-    exit_info = duration.exit(f"block_rq-{key}", timestamp)
-    return exit_info
+    duration.entry(f"{kind}-{number}@{cpu}", (irq or softirq, timestamp))
 
 
-def handle_irq_handler_start_event(info, cpu, duration, timestamp):
-    d = _findall_first(r"irq=(\d+) name=(.+)", info)
-    key, data = int(d[0]), d[1]
-    duration.entry(f"irq_handler-{key}@{cpu}", (data, timestamp))
-
-
-def handle_irq_handler_end_event(info, cpu, duration, timestamp):
-    key = int(_findall_first(r"irq=(\d+)", info))
-    exit_info = duration.exit(f"irq_handler-{key}@{cpu}", timestamp)
-    return exit_info
-
-
-def handle_softirq_start_event(info, cpu, duration, timestamp):
-    d = _findall_first(r"vec=(\d+) \[action=([A-Z_]+)\]", info)
-    key, data = int(d[0]), d[1]
-    duration.entry(f"softirq-{key}@{cpu}", (data, timestamp))
-
-
-def handle_softirq_end_event(info, cpu, duration, timestamp):
-    key = int(_findall_first(r"vec=(\d+)", info))
-    exit_info = duration.exit(f"softirq-{key}@{cpu}", timestamp)
-    return exit_info
+def handle_irq_end_event(info, cpu, duration, timestamp):
+    """irq_handler_exit and softirq_exit"""
+    kind, number = _findall_first(r"^(irq|vec)=(\d+)", info)
+    return duration.exit(f"{kind}-{number}@{cpu}", timestamp)
 
 
 # Events that open a slice: event -> handler
 START_EVENTS = {
     # Not block_rq_insert: it is skipped when the disk has no I/O scheduler.
     "block_rq_issue": handle_bio_start_event,
-    "irq_handler_entry": handle_irq_handler_start_event,
-    "softirq_entry": handle_softirq_start_event,
+    "irq_handler_entry": handle_irq_start_event,
+    "softirq_entry": handle_irq_start_event,
 }
 # Events that close it: event -> (track group, handler)
 END_EVENTS = {
     "block_rq_complete": ("block_rq", handle_bio_end_event),
-    "irq_handler_exit": ("irq_handler", handle_irq_handler_end_event),
-    "softirq_exit": ("softirq", handle_softirq_end_event),
+    "irq_handler_exit": ("irq_handler", handle_irq_end_event),
+    "softirq_exit": ("softirq", handle_irq_end_event),
 }
 # Grouped by CPU; any other event goes on a track of its thread.
 CPU_TRACKS = {"sched_switch", "irq_handler", "softirq", "block_rq"}

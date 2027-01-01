@@ -1,11 +1,12 @@
 """Shared building blocks for @TS-framed sampler raw files.
 
-Every sampler under ``helpers/`` writes a raw file as a stream of
+Every sampler writes a raw file as a stream of
 ``@TS <seconds>`` lines interleaved with the snapshot body (e.g.
 ``/proc/diskstats``). Every parser then reduces that into a
 ``general_counter`` file with one ``#`` header row and ``[ts] v1,v2,...``
-data rows. This module factors out the two pieces every parser needs:
+data rows. This module factors out the pieces every parser needs:
 
+* :func:`parse_args` — the ``-i`` / ``-o`` command line.
 * :func:`iter_ts_samples` — yield ``(ts_str, lines)`` per ``@TS`` block.
 * :class:`CounterFile` — buffer the counter rows and flush them at the end,
   in either fixed- or dynamic-column mode.
@@ -14,6 +15,21 @@ Trimming the pre-command warmup window is the job of ``parser/main.py``,
 which reads ``$OUTPUT/start_ts`` and filters rows at plot time; helpers
 emit the full sample series unmodified.
 """
+
+import argparse
+import re
+
+
+def parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-i", "--input", required=True, help="raw file recorded by tracer.sh")
+    ap.add_argument("-o", "--output-dir", required=True, help="existing directory for the .counter files")
+    return ap.parse_args()
+
+
+def sanitize(name):
+    """Replace what could break a file name or the comma-separated header."""
+    return re.sub(r"[^A-Za-z0-9_.:%\-\[\]]+", "_", name)
 
 
 def iter_ts_samples(file):

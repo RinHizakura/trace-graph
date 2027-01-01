@@ -4,13 +4,12 @@ general_counter file named ``netstat.counter`` inside the output directory.
 Counts become per-second rates.
 """
 
-import argparse
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from counter_file import CounterFile, iter_ts_samples
+from counter_file import CounterFile, iter_ts_samples, parse_args
 
 
 def _parse_netstat_block(lines):
@@ -37,12 +36,7 @@ def _parse_netstat_block(lines):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True, help="raw netstat samples recorded by tracer.sh")
-    ap.add_argument("-o", "--output-dir", required=True, help="directory to write netstat.counter into")
-    args = ap.parse_args()
-
-    os.makedirs(args.output_dir, exist_ok=True)
+    args = parse_args()
     cf = CounterFile(os.path.join(args.output_dir, "netstat.counter"))
     with open(args.input) as f:
         for ts, lines in iter_ts_samples(f):
