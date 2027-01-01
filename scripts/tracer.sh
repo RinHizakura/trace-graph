@@ -19,6 +19,9 @@ declare -A SAMPLE_CMD=(
     [diskstats]="cat /proc/diskstats"
 )
 declare -A BUNDLED=()
+SAMPLE_DMESG=0
+SAMPLE_NVME=0
+NVME_DEVS=()
 PROBE_LIST=()
 
 function enable_event()
@@ -39,6 +42,10 @@ function ftrace_sampler()
             # Disable the trace first before we setup everything
             echo 0 > $SYSFS_TRACE/events/enable
             echo 0 > $SYSFS_TRACE/tracing_on
+
+            # Large per-CPU buffer so heavy event rates don't
+            # overwrite the ring buffer mid-trace.
+            echo 100000 > $SYSFS_TRACE/buffer_size_kb
 
             # Use the boot clock so ftrace timestamps line up with /proc/uptime
             # (the clock the samplers and START_TS use); the trace_clock write
@@ -89,6 +96,8 @@ function ftrace_sampler()
             echo > $SYSFS_TRACE/set_event_pid
             echo nop > $SYSFS_TRACE/current_tracer
             echo local > $SYSFS_TRACE/trace_clock
+            # Shrink the buffer back so the RAM isn't held between traces
+            echo 1408 > $SYSFS_TRACE/buffer_size_kb
             ;;
     esac
 }
@@ -158,7 +167,7 @@ function as_user()
 function print_help()
 {
     cat <<EOF
-Usage: $(basename "$0") [options] cmd
+Usage: $(basename "$0") [options] [--] cmd...
 
 Record cmd and write trace.pftrace to the current directory.
 
@@ -173,6 +182,7 @@ comma-separated lists. With none of them, --ftrace sched is used.
   --ftrace bio         block requests, from issue to completion
   --ftrace cpuidle     CPU idle states
   --ftrace irq         hard and soft IRQs
+  --ftrace nvme        NVMe commands, from setup to completion
   --ftrace sched       task switches
   -e EVENT             one ftrace event, e.g. sched/sched_switch
 
@@ -180,6 +190,8 @@ comma-separated lists. With none of them, --ftrace sched is used.
   --tracer netstat     /proc/net/netstat, per second
   --tracer interrupts  /proc/interrupts, per second
   --tracer diskstats   throughput and IOPS from /proc/diskstats
+  --tracer dmesg       kernel log
+  --tracer nvme-smart  NVMe SMART log of every device, or nvme-smart=/dev/nvme0
 
   --probe FUNC         calls per second of a kernel function, via kprobe
   -t CMD               your own helper, run alongside cmd
@@ -198,6 +210,7 @@ function add_ftrace_preset()
             cpuidle) EVENT_LIST+=("power/cpu_idle");;
             irq) EVENT_LIST+=("irq/irq_handler_entry" "irq/irq_handler_exit" \
                               "irq/softirq_entry" "irq/softirq_exit");;
+            nvme) EVENT_LIST+=("nvme/nvme_setup_cmd" "nvme/nvme_complete_rq");;
             sched) EVENT_LIST+=("sched/sched_switch");;
             *) echo "Unknown --ftrace preset: $item" >&2; print_help; exit 1;;
         esac
@@ -210,10 +223,16 @@ function add_bundled_tracer()
     local item
     for item in $1; do
         [ -z "$item" ] && continue
-        if [[ -z "${SAMPLE_CMD[$item]}" ]]; then
-            echo "Unknown --tracer name: $item" >&2; print_help; exit 1
-        fi
-        BUNDLED[$item]=1
+        case "$item" in
+            dmesg) SAMPLE_DMESG=1;;
+            nvme-smart) SAMPLE_NVME=1;;
+            nvme-smart=*) SAMPLE_NVME=1; NVME_DEVS+=("${item#nvme-smart=}");;
+            *)
+                if [[ -z "${SAMPLE_CMD[$item]}" ]]; then
+                    echo "Unknown --tracer name: $item" >&2; print_help; exit 1
+                fi
+                BUNDLED[$item]=1;;
+        esac
     done
 }
 
@@ -255,8 +274,12 @@ do
             TRACERS+=("$OPTARG");;
         h)
             print_help; exit 0;;
-        ?)
-            print_help; exit 1;;
+        :)
+            echo "Error: option -$OPTARG requires an argument" >&2
+            exit 1;;
+        \?)
+            echo "Error: unknown option -$OPTARG" >&2
+            exit 1;;
     esac
 done
 
@@ -270,7 +293,7 @@ else
 fi
 
 if [ "$CMD" == "" ]; then
-    print_help
+    echo "Error: no command specified" >&2
     exit 1
 fi
 
@@ -303,6 +326,19 @@ RAW_NAMES=("${!BUNDLED[@]}")
 for name in "${!BUNDLED[@]}"; do
     TRACERS+=("sample ${OUTPUT@Q}/$name.raw ${SAMPLE_CMD[$name]}")
 done
+if [[ $SAMPLE_DMESG -eq 1 ]]; then
+    # Not in RAW_NAMES: parser/main.py picks up $OUTPUT/dmesg.log directly,
+    # like ftrace.log.
+    TRACERS+=("${HELPERS_DIR@Q}/dmesg/dmesg_sampler.sh -o ${OUTPUT@Q}/dmesg.log")
+fi
+if [[ $SAMPLE_NVME -eq 1 ]]; then
+    nvme_dev_args=""
+    for d in "${NVME_DEVS[@]}"; do
+        nvme_dev_args+=" -d ${d@Q}"
+    done
+    TRACERS+=("${HELPERS_DIR@Q}/nvme_smart/nvme_smart_sampler.sh -o ${OUTPUT@Q}/nvme_smart.raw -p 1$nvme_dev_args")
+    RAW_NAMES+=(nvme_smart)
+fi
 if [[ ${#PROBE_LIST[@]} -gt 0 ]]; then
     probe_args=""
     for f in "${PROBE_LIST[@]}"; do

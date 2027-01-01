@@ -48,7 +48,7 @@ def handle_sched_switch_event(info, cpu, duration, timestamp):
 
     # Ignore the swapper thread
     if not "swapper" in cur:
-        duration.entry(f"sched-{cur_pid}@{cpu}", (cur, timestamp))
+        duration.entry(f"sched-{cur_pid}@{cpu}", (f"{cur}-{cur_pid}", timestamp))
 
     if not "swapper" in prev:
         return duration.exit(f"sched-{prev_pid}@{cpu}", timestamp)
@@ -66,17 +66,48 @@ def handle_cpu_idle_event(info):
     return (f"CPU{cpu_id:03d}", state)
 
 
-def handle_bio_start_event(info, cpu, duration, timestamp):
-    *key, comm = _findall_first(
-        r"(\d+),(\d+) \w+ \d+ \(\w*\) (\d+) \+ (\d+) [\w,]+ \[(.+)\]$", info
+def handle_bio_start_event(info, task, duration, timestamp):
+    key = _findall_first(
+        r"(\d+),(\d+) \w+ \d+ \(\w*\) (\d+) \+ (\d+) (?:[\w,]+ )?\[.+\]$", info
     )
-    # No CPU in the key: a request often completes on another CPU.
-    duration.entry(f"block_rq-{'_'.join(key)}", (f"Comm={comm}", timestamp))
+    # No cpu in the key: a request is usually completed on a different CPU
+    # (IRQ affinity) than the one that issued it.
+    # block_rq_issue fires in the submitting task's context, so the ftrace
+    # line prefix (comm-pid) identifies who issued the request.
+    duration.entry(f"block_rq-{'_'.join(key)}", (task, timestamp))
 
 
-def handle_bio_end_event(info, cpu, duration, timestamp):
+def handle_bio_end_event(info, duration, timestamp):
     key = _findall_first(r"(\d+),(\d+) \w+ \(\w*\) (\d+) \+ (\d+) ", info)
-    return duration.exit(f"block_rq-{'_'.join(key)}", timestamp)
+    exit_info = duration.exit(f"block_rq-{'_'.join(key)}", timestamp)
+    return f"{key[0]},{key[1]}", exit_info
+
+
+def handle_nvme_setup_event(info, task, duration, timestamp):
+    # nvme0: disk=nvme0n1, qid=1, cmdid=8202, nsid=1, flags=0x0, meta=0x0,
+    # cmd=(nvme_cmd_read slba=190896, len=7, ...)
+    # Admin commands have no "disk=..." part.
+    ctrl, qid, cmdid, opcode = _findall_first(
+        r"nvme(\d+): (?:disk=\S+, )?qid=(\d+), cmdid=(\d+), .*cmd=\((\S+)", info
+    )
+    # ponytail: cmdid low 12 bits are the blk-mq tag, upper bits are a
+    # generation counter (kernel >= 5.17; older kernels have no genctr so
+    # the mask is a no-op).
+    tag = int(cmdid) & 0xFFF
+    # nvme_setup_cmd fires in the submitting task's context, so the ftrace
+    # line prefix (comm-pid) identifies who issued the command.
+    duration.entry(
+        f"nvme_cmd-{ctrl}_{qid}_{cmdid}", (f"{opcode} tag={tag} {task}", timestamp)
+    )
+
+
+def handle_nvme_complete_event(info, duration, timestamp):
+    # nvme0: disk=nvme0n1, qid=1, cmdid=8202, res=0x0, retries=0, ...
+    ctrl, qid, cmdid = _findall_first(
+        r"nvme(\d+): (?:disk=\S+, )?qid=(\d+), cmdid=(\d+)", info
+    )
+    exit_info = duration.exit(f"nvme_cmd-{ctrl}_{qid}_{cmdid}", timestamp)
+    return f"nvme{ctrl}-q{qid}", exit_info
 
 
 def handle_irq_start_event(info, cpu, duration, timestamp):
@@ -93,21 +124,25 @@ def handle_irq_end_event(info, cpu, duration, timestamp):
     return duration.exit(f"{kind}-{number}@{cpu}", timestamp)
 
 
-# Events that open a slice: event -> handler
-START_EVENTS = {
-    # Not block_rq_insert: it is skipped when the disk has no I/O scheduler.
-    "block_rq_issue": handle_bio_start_event,
+# Slices grouped by CPU. Start event -> handler, end event -> (group, handler)
+CPU_STARTS = {
     "irq_handler_entry": handle_irq_start_event,
     "softirq_entry": handle_irq_start_event,
 }
-# Events that close it: event -> (track group, handler)
-END_EVENTS = {
-    "block_rq_complete": ("block_rq", handle_bio_end_event),
+CPU_ENDS = {
     "irq_handler_exit": ("irq_handler", handle_irq_end_event),
     "softirq_exit": ("softirq", handle_irq_end_event),
 }
-# Grouped by CPU; any other event goes on a track of its thread.
-CPU_TRACKS = {"sched_switch", "irq_handler", "softirq", "block_rq"}
+# The same for requests, grouped by device or hardware queue instead.
+REQUEST_STARTS = {
+    # Not block_rq_insert: it is skipped when the disk has no I/O scheduler.
+    "block_rq_issue": handle_bio_start_event,
+    "nvme_setup_cmd": handle_nvme_setup_event,
+}
+REQUEST_ENDS = {
+    "block_rq_complete": ("block_rq", handle_bio_end_event),
+    "nvme_complete_rq": ("nvme_cmd", handle_nvme_complete_event),
+}
 
 
 def parse_ftrace(trace, file, start_ts=None):
@@ -119,7 +154,11 @@ def parse_ftrace(trace, file, start_ts=None):
     regex = rf"({name}+)-(\d+)\s+(\([\d -]+\))\s+\[(\d+)\]\s+([\w.]+)\s+(\d+\.\d+):\s+(\w+):\s(.+)"
 
     duration = DurationTracker()
-    bio_lane_ends = {}  # cpu -> end time of the last slice in each lane
+    # Overlapping request slices (many commands in flight on one queue or
+    # device) buffered here and emitted onto sibling "lane" tracks at the
+    # end: Perfetto's track model only nests slices, two overlapping slices
+    # on one track render with garbage widths.
+    pending = {}
     timestamp = None
 
     for line in file:
@@ -129,8 +168,7 @@ def parse_ftrace(trace, file, start_ts=None):
         if written and int(written[1]) < int(written[2]):
             print(
                 f"[WARN] ftrace buffer overflowed: only the last {written[1]} of "
-                f"{written[2]} events were kept. Record fewer events, or raise "
-                "/sys/kernel/tracing/buffer_size_kb"
+                f"{written[2]} events were kept. Record fewer events or for less time"
             )
 
         items = re.findall(regex, sample)
@@ -171,40 +209,43 @@ def parse_ftrace(trace, file, start_ts=None):
             )
             trace.add_counter_event(counter_uuid, timestamp, value)
             continue
-        elif event in START_EVENTS:
-            START_EVENTS[event](info, cpu, duration, timestamp)
+        elif event in CPU_STARTS:
+            CPU_STARTS[event](info, cpu, duration, timestamp)
             continue
-        elif event in END_EVENTS:
-            event, handler = END_EVENTS[event]
+        elif event in CPU_ENDS:
+            event, handler = CPU_ENDS[event]
             exit_info = handler(info, cpu, duration, timestamp)
+        elif event in REQUEST_STARTS:
+            task = f"{name}-{process_id}"
+            REQUEST_STARTS[event](info, task, duration, timestamp)
+            continue
+        elif event in REQUEST_ENDS:
+            event, handler = REQUEST_ENDS[event]
+            track_name, exit_info = handler(info, duration, timestamp)
+            if exit_info:
+                pending.setdefault((event, track_name), []).append((*exit_info, info))
+                continue
 
-        if event in CPU_TRACKS:
-            track_name = f"CPU{cpu}"
-            if event == "block_rq" and exit_info:
-                # Requests overlap, but slices on one track must nest. They come
-                # in end order, so a lane is free once its last slice has ended.
-                start = exit_info[1]
-                ends = bio_lane_ends.setdefault(cpu, [])
-                lane = next((i for i, end in enumerate(ends) if end <= start), len(ends))
-                ends[lane:lane + 1] = [timestamp]
-                if lane:
-                    track_name += f" #{lane + 1}"
-            track_uuid = trace.make_track(
-                f"{event}/{track_name}", name=track_name, parent_key=event
-            )
+        if event in ("sched_switch", "irq_handler", "softirq"):
+            track_key = track_name = f"CPU{cpu}"
+        elif event in ("block_rq", "nvme_cmd"):
+            track_key = track_name
         else:
-            track_key = f"thread:{process_id}"
-            track_uuid = trace.make_track(track_key, name=f"{name}-{process_id}")
+            # Keyed by PID alone: exec changes the name.
+            track_key, track_name = f"thread:{process_id}", f"{name}-{process_id}"
+        track_uuid = trace.make_track(
+            f"{event}/{track_key}", name=track_name, parent_key=event
+        )
 
         if exit_info:
             (slice_name, start, dur) = exit_info
             trace.add_complete_event(track_uuid, slice_name, start, dur, info)
         else:
-            trace.add_instant_event(track_uuid, event, timestamp, info)
+            trace.add_instant_event(track_uuid, name, timestamp, info)
 
     if duration.missing_starts:
         print(
-            f"[INFO] {duration.missing_starts} tasks, IRQs or block requests began "
+            f"[INFO] {duration.missing_starts} tasks, IRQs or I/O requests began "
             "before the recording, so their first slice is missing"
         )
 
@@ -220,3 +261,30 @@ def parse_ftrace(trace, file, start_ts=None):
         trace.add_complete_event(
             track_uuid, task, start, timestamp - start, "still running at trace end"
         )
+
+    emit_lanes(trace, pending)
+
+
+def emit_lanes(trace, pending):
+    """Emit buffered overlapping slices onto per-lane sibling tracks.
+
+    Greedy interval partitioning: sort by start time, place each slice on
+    the first lane that is already free, open a new lane otherwise.
+    """
+    for (event, track_name), slices in pending.items():
+        base_key = f"{event}/{track_name}"
+        trace.make_track(base_key, name=track_name, parent_key=event)
+        slices.sort(key=lambda s: s[1])
+        lane_ends = []
+        for slice_name, start, dur, info in slices:
+            for i, end in enumerate(lane_ends):
+                if end < start:
+                    lane_ends[i] = start + dur
+                    break
+            else:
+                i = len(lane_ends)
+                lane_ends.append(start + dur)
+            track_uuid = trace.make_track(
+                f"{base_key}/{i}", name=f"{i}", parent_key=base_key
+            )
+            trace.add_complete_event(track_uuid, slice_name, start, dur, info)

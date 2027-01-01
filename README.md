@@ -49,6 +49,7 @@ comma-separated lists. With none of them, `--ftrace sched` is used.
 | `--ftrace sched`   | Task switches                                                  |
 | `--ftrace irq`     | Hard and soft IRQ entry/exit                                   |
 | `--ftrace bio`     | Block requests, from issue to completion                       |
+| `--ftrace nvme`    | NVMe commands, from setup to completion                        |
 | `--ftrace cpuidle` | CPU idle states                                                |
 | `--ftrace all`     | Every kernel event (large traces)                              |
 | `-e EVENT`         | One ftrace event, e.g. `-e sched/sched_switch`                 |
@@ -56,6 +57,8 @@ comma-separated lists. With none of them, `--ftrace sched` is used.
 | `--tracer netstat` | `/proc/net/netstat`, as events per second                      |
 | `--tracer interrupts` | Interrupts per second for each IRQ                          |
 | `--tracer diskstats`  | Throughput and IOPS per block device                        |
+| `--tracer dmesg`      | Kernel log                                                  |
+| `--tracer nvme-smart` | NVMe SMART log, needs `nvme-cli`. One device: `nvme-smart=/dev/nvme0` |
 | `--probe FUNC`     | Calls per second of a kernel function, via kprobe              |
 | `-t CMD`           | Your own sampler, see below                                    |
 
@@ -81,6 +84,13 @@ that `tracer.sh` expands `$OUTPUT`. It must keep running until it is stopped:
 
 ```
 $ scripts/tracer.sh -t './my_sampler.sh > $OUTPUT/my.counter' "sleep 5"
+```
+
+## Tests
+
+```
+$ pip install pytest
+$ pytest ./parser/test_parser.py -v
 ```
 
 ## Why not Perfetto's own ftrace importer?
