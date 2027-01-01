@@ -13,6 +13,7 @@ class DurationTracker:
 
     def __init__(self):
         self.data = {}
+        self.missing_starts = 0
 
     def entry(self, name, data):
         if self.data.get(name) != None:
@@ -27,9 +28,7 @@ class DurationTracker:
 
     def exit(self, name, timestamp):
         if not self.data.get(name):
-            print(
-                f"[WARN] Missing the paired start event of {name}, fallback to instant event"
-            )
+            self.missing_starts += 1
             return None
 
         data = self.data[name]
@@ -139,7 +138,8 @@ def handle_softirq_end_event(info, cpu, duration, timestamp):
 
 # Events that open a slice: event -> handler
 START_EVENTS = {
-    "block_rq_insert": handle_bio_start_event,
+    # Not block_rq_insert: it is skipped when the disk has no I/O scheduler.
+    "block_rq_issue": handle_bio_start_event,
     "irq_handler_entry": handle_irq_handler_start_event,
     "softirq_entry": handle_softirq_start_event,
 }
@@ -150,7 +150,7 @@ END_EVENTS = {
     "softirq_exit": ("softirq", handle_softirq_end_event),
 }
 # Grouped by CPU; any other event goes on a track of its thread.
-CPU_TRACKS = {"sched_switch", "cpu_idle", "irq_handler", "softirq", "block_rq"}
+CPU_TRACKS = {"sched_switch", "irq_handler", "softirq", "block_rq"}
 
 
 def parse_ftrace(trace, file, start_ts=None):
@@ -199,14 +199,21 @@ def parse_ftrace(trace, file, start_ts=None):
         # Perfetto wants nanoseconds
         timestamp = int(time * 10**9)
 
-        counter = None
         exit_info = None
         if event == "sched_switch":
             exit_info = handle_sched_switch_event(info, cpu, duration, timestamp)
             if not exit_info:
                 continue
         elif event == "cpu_idle":
-            counter = handle_cpu_idle_event(info)
+            counter_name, value = handle_cpu_idle_event(info)
+            counter_uuid = trace.make_track(
+                f"{event}/{counter_name}",
+                name=counter_name,
+                parent_key=event,
+                counter=True,
+            )
+            trace.add_counter_event(counter_uuid, timestamp, value)
+            continue
         elif event in START_EVENTS:
             START_EVENTS[event](info, cpu, duration, timestamp)
             continue
@@ -235,17 +242,14 @@ def parse_ftrace(trace, file, start_ts=None):
         if exit_info:
             (slice_name, start, dur) = exit_info
             trace.add_complete_event(track_uuid, slice_name, start, dur, info)
-        elif counter:
-            counter_name, value = counter
-            counter_uuid = trace.make_track(
-                f"{event}/{counter_name}",
-                name=counter_name,
-                parent_key=event,
-                counter=True,
-            )
-            trace.add_counter_event(counter_uuid, timestamp, value)
         else:
             trace.add_instant_event(track_uuid, event, timestamp, info)
+
+    if duration.missing_starts:
+        print(
+            f"[INFO] {duration.missing_starts} tasks, IRQs or block requests began "
+            "before the recording, so their first slice is missing"
+        )
 
     # Tasks still on a CPU when the trace ended have no switch-out event.
     running = {}

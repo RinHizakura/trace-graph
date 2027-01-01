@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -e
 
-SYSFS_TRACE=/sys/kernel/debug/tracing
+SYSFS_TRACE=/sys/kernel/tracing
+[ -d $SYSFS_TRACE/events ] || SYSFS_TRACE=/sys/kernel/debug/tracing
 
 function enable_event()
 {
@@ -65,7 +66,7 @@ function ftrace_sampler()
             echo 0 > $SYSFS_TRACE/events/enable
 
             # Output result
-            cat $SYSFS_TRACE/trace > $FTRACE_OUTPUT
+            cat $SYSFS_TRACE/trace > "$FTRACE_OUTPUT"
 
             # Cleanup the change of ftrace
             echo > $SYSFS_TRACE/set_event_pid
@@ -120,9 +121,9 @@ function stop_recording()
 # the raw artifacts on disk stay complete.
 function post_parse()
 {
-    for parse in "${POST_PARSE[@]}"; do
-        echo "Parsing: $parse"
-        eval "$parse"
+    for name in "${RAW_NAMES[@]}"; do
+        echo "Parsing: $name"
+        "$HELPERS_DIR/$name/${name}_parser.py" -i "$OUTPUT/$name.raw" -o "$OUTPUT"
     done
 }
 
@@ -139,36 +140,33 @@ function as_user()
 
 function print_help()
 {
-    usage="$(basename "$0") [-h] [-o output] [-e event] [-p] [-t cmd] [--ftrace preset] [--tracer name] [--probe func] cmd \n
-Record cmd and write trace.pftrace to the current directory. \n
-where:                                                 \n
-    -h  show this help text                            \n
-    -o  specify the raw log directory (default /tmp/trace_log) \n
-    -e  select the event for ftrace                    \n
-    -p  trace only the run command and its childs' PID \n
-    -t  run this tracer helper alongside the target command (repeatable) \n
-\n
-With no event, tracer or probe selected, --ftrace sched is used. \n
-\n
-convenience ftrace presets (named ftrace event groups, repeatable): \n
-    --ftrace all       enable every ftrace event                   \n
-    --ftrace bio       block_rq_insert / block_rq_complete         \n
-    --ftrace cpuidle   power/cpu_idle                              \n
-    --ftrace irq       irq + softirq entry/exit                    \n
-    --ftrace sched     sched/sched_switch                          \n
-\n
-convenience bundled tracers (run a helper and convert it to a counter, repeatable): \n
-    --tracer ss          sample TCP socket stats (ss -tin) \n
-    --tracer netstat     sample /proc/net/netstat          \n
-    --tracer interrupts  sample /proc/interrupts           \n
-    --tracer diskstats   sample /proc/diskstats            \n
-\n
-kprobe call counters (one column per function in probe.counter, repeatable): \n
-    --probe FUNC         add a kprobe on kernel symbol FUNC and emit its calls per second \n
-\n
-Use -e for any raw ftrace event and -t for any custom helper; the long options above are shorthand for the bundled ones."
+    cat <<EOF
+Usage: $(basename "$0") [options] cmd
 
-    echo -e $usage
+Record cmd and write trace.pftrace to the current directory.
+
+  -h                   show this help text
+  -o DIR               raw log directory (default: /tmp/trace_log)
+  -p                   limit ftrace to cmd and its children
+
+What to record. All can be combined and repeated, and the long options take
+comma-separated lists. With none of them, --ftrace sched is used.
+
+  --ftrace all         every ftrace event
+  --ftrace bio         block requests, from issue to completion
+  --ftrace cpuidle     CPU idle states
+  --ftrace irq         hard and soft IRQs
+  --ftrace sched       task switches
+  -e EVENT             one ftrace event, e.g. sched/sched_switch
+
+  --tracer ss          TCP socket stats (ss -tin)
+  --tracer netstat     /proc/net/netstat, per second
+  --tracer interrupts  /proc/interrupts, per second
+  --tracer diskstats   throughput and IOPS from /proc/diskstats
+
+  --probe FUNC         calls per second of a kernel function, via kprobe
+  -t CMD               your own helper, run alongside cmd
+EOF
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -196,7 +194,7 @@ add_ftrace_preset()
         [ -z "$item" ] && continue
         case "$item" in
             all) ALL_EVENTS=1;;
-            bio) EVENT_LIST+=("block/block_rq_insert" "block/block_rq_complete");;
+            bio) EVENT_LIST+=("block/block_rq_issue" "block/block_rq_complete");;
             cpuidle) EVENT_LIST+=("power/cpu_idle");;
             irq) EVENT_LIST+=("irq/irq_handler_entry" "irq/irq_handler_exit" \
                               "irq/softirq_entry" "irq/softirq_exit");;
@@ -300,18 +298,18 @@ FTRACE_OUTPUT="$OUTPUT/ftrace.log"
 
 # Translate the convenience long options into a bundled sampler (run alongside
 # the target via the same -t machinery) plus a parse step run after it stops.
-POST_PARSE=()
+# TRACERS are eval'd, hence the @Q quoting.
+RAW_NAMES=("${!BUNDLED[@]}")
 for name in "${!BUNDLED[@]}"; do
-    TRACERS+=("sample $OUTPUT/$name.raw ${SAMPLE_CMD[$name]}")
-    POST_PARSE+=("$HELPERS_DIR/$name/${name}_parser.py -i $OUTPUT/$name.raw -o $OUTPUT")
+    TRACERS+=("sample ${OUTPUT@Q}/$name.raw ${SAMPLE_CMD[$name]}")
 done
 if [[ ${#PROBE_LIST[@]} -gt 0 ]]; then
     probe_args=""
     for f in "${PROBE_LIST[@]}"; do
-        probe_args+=" -f $f"
+        probe_args+=" -f ${f@Q}"
     done
-    TRACERS+=("$HELPERS_DIR/probe/probe_sampler.sh -o $OUTPUT/probe.raw -p 1$probe_args")
-    POST_PARSE+=("$HELPERS_DIR/probe/probe_parser.py -i $OUTPUT/probe.raw -o $OUTPUT")
+    TRACERS+=("${HELPERS_DIR@Q}/probe/probe_sampler.sh -o ${OUTPUT@Q}/probe.raw -p 1$probe_args")
+    RAW_NAMES+=(probe)
 fi
 
 if [[ $ALL_EVENTS -eq 0 && ${#EVENT_LIST[@]} -eq 0 && ${#TRACERS[@]} -eq 0 ]]; then
@@ -422,7 +420,7 @@ if [[ -n "$SUDO_USER" ]]; then
     chown -R "$SUDO_USER" "$OUTPUT"
 fi
 as_user "$SCRIPT_DIR/../parser/main.py" "$OUTPUT" --output trace.pftrace
-for name in "${!BUNDLED[@]}" ${PROBE_LIST:+probe}; do
+for name in "${RAW_NAMES[@]}"; do
     if ! awk -v start="$START_TS" '$1 == "@TS" && $2 >= start { n++ } END { exit !n }' \
             "$OUTPUT/$name.raw"; then
         echo "[WARN] $name is missing from the trace: it is sampled once per second" \
@@ -432,3 +430,4 @@ done
 echo "Done. Trace: $PWD/trace.pftrace"
 echo "To view it in Perfetto UI run:"
 echo "  $SCRIPT_DIR/open_trace.py trace.pftrace"
+exit $ret

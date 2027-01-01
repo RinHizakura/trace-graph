@@ -48,7 +48,7 @@ comma-separated lists. With none of them, `--ftrace sched` is used.
 |--------------------|----------------------------------------------------------------|
 | `--ftrace sched`   | Task switches                                                  |
 | `--ftrace irq`     | Hard and soft IRQ entry/exit                                   |
-| `--ftrace bio`     | Block request insert/complete                                  |
+| `--ftrace bio`     | Block requests, from issue to completion                       |
 | `--ftrace cpuidle` | CPU idle states                                                |
 | `--ftrace all`     | Every kernel event (large traces)                              |
 | `-e EVENT`         | One ftrace event, e.g. `-e sched/sched_switch`                 |
