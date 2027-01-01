@@ -129,16 +129,17 @@ function stop_recording()
         pkill -KILL -P "$CPID" 2>/dev/null || true
         kill -KILL "$CPID" 2>/dev/null || true
     fi
+    # Before the tracers stop: removing a kprobe clears the ftrace buffer.
+    if [[ $FTRACE -eq 1 ]]; then
+        ftrace_sampler stop || true
+        echo "ftrace sampler stopped. Output: $FTRACE_OUTPUT"
+    fi
     for pid in "${TRACER_PIDS[@]}"; do
         kill "$pid" 2>/dev/null || true
     done
     for pid in "${TRACER_PIDS[@]}"; do
         wait "$pid" 2>/dev/null || true
     done
-    if [[ $FTRACE -eq 1 ]]; then
-        ftrace_sampler stop
-        echo "ftrace sampler stopped. Output: $FTRACE_OUTPUT"
-    fi
 }
 
 # Run all the post-cmd reductions: convert each bundled sampler's raw file

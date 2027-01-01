@@ -78,6 +78,8 @@ for func in "${FUNCS[@]}"; do
         exit 1
     fi
     NAMES+=("$name")
+    # Match nothing: only the hit count is needed, not an ftrace event per call.
+    echo 'common_pid < 0' > "$TRACEFS/events/kprobes/${name}/filter"
     echo 1 > "$TRACEFS/events/kprobes/${name}/enable"
 done
 
