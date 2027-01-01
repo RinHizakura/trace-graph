@@ -79,7 +79,7 @@ def _sanitize(name):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True, help="raw ss samples produced by ss_sampler.sh")
+    ap.add_argument("-i", "--input", required=True, help="raw ss samples recorded by tracer.sh")
     ap.add_argument("-o", "--output-dir", required=True, help="directory to write ss_<conn>.counter files into")
     args = ap.parse_args()
 

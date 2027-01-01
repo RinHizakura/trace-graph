@@ -62,7 +62,7 @@ def _format_rate(numerator, dt):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("-i", "--input", required=True,
-                    help="raw diskstats samples produced by diskstats_sampler.sh")
+                    help="raw diskstats samples recorded by tracer.sh")
     ap.add_argument("-o", "--output-dir", required=True,
                     help="directory to write diskstats_<device>.counter files into")
     ap.add_argument("-d", "--device", action="append", default=[],

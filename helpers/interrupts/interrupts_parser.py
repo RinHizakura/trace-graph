@@ -64,7 +64,7 @@ def _parse_interrupts_block(lines):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True, help="raw interrupts samples produced by interrupts_sampler.sh")
+    ap.add_argument("-i", "--input", required=True, help="raw interrupts samples recorded by tracer.sh")
     ap.add_argument("-o", "--output-dir", required=True, help="directory to write interrupts.counter into")
     args = ap.parse_args()
 

@@ -66,6 +66,22 @@ function ftrace_sampler()
     esac
 }
 
+# Append the output of a command to FILE every second, each time after a
+# "@TS <seconds>" line. Parsing waits until the end to keep this loop cheap.
+# Usage: sample FILE CMD...
+function sample()
+{
+    local out=$1
+    shift
+    while true; do
+        {
+            echo "@TS $(awk '{print $1}' /proc/uptime)"
+            "$@" 2>/dev/null || true
+        } >> "$out"
+        sleep 1
+    done
+}
+
 # Stop whatever is still running. Also the EXIT trap, so that no error or signal
 # leaves the target, a sampler or ftrace active.
 function stop_recording()
@@ -148,15 +164,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HELPERS_DIR="$SCRIPT_DIR/../helpers"
 
 OUTPUT="/tmp/trace_log"
-EVENT=$SYSFS_TRACE/events
 EVENT_LIST=()
 ALL_EVENTS=0
 PID=0
 TRACERS=()
-SAMPLE_SS=0
-SAMPLE_NETSTAT=0
-SAMPLE_IRQ=0
-SAMPLE_DISKSTATS=0
+# What each bundled tracer samples; helpers/<name>/<name>_parser.py reads it.
+declare -A SAMPLE_CMD=(
+    [ss]="ss -tin"
+    [netstat]="cat /proc/net/netstat"
+    [interrupts]="cat /proc/interrupts"
+    [diskstats]="cat /proc/diskstats"
+)
+declare -A BUNDLED=()
 PROBE_LIST=()
 add_ftrace_preset()
 {
@@ -182,13 +201,10 @@ add_bundled_tracer()
     local item
     for item in $1; do
         [ -z "$item" ] && continue
-        case "$item" in
-            ss) SAMPLE_SS=1;;
-            netstat) SAMPLE_NETSTAT=1;;
-            interrupts) SAMPLE_IRQ=1;;
-            diskstats) SAMPLE_DISKSTATS=1;;
-            *) echo "Unknown --tracer name: $item" >&2; print_help; exit 1;;
-        esac
+        if [[ -z "${SAMPLE_CMD[$item]}" ]]; then
+            echo "Unknown --tracer name: $item" >&2; print_help; exit 1
+        fi
+        BUNDLED[$item]=1
     done
 }
 
@@ -268,22 +284,10 @@ FTRACE_OUTPUT="$OUTPUT/ftrace.log"
 # Translate the convenience long options into a bundled sampler (run alongside
 # the target via the same -t machinery) plus a parse step run after it stops.
 POST_PARSE=()
-if [[ $SAMPLE_SS -eq 1 ]]; then
-    TRACERS+=("$HELPERS_DIR/ss/ss_sampler.sh -o $OUTPUT/ss.raw -p 1")
-    POST_PARSE+=("$HELPERS_DIR/ss/ss_parser.py -i $OUTPUT/ss.raw -o $OUTPUT")
-fi
-if [[ $SAMPLE_NETSTAT -eq 1 ]]; then
-    TRACERS+=("$HELPERS_DIR/netstat/netstat_sampler.sh -o $OUTPUT/netstat.raw -p 1")
-    POST_PARSE+=("$HELPERS_DIR/netstat/netstat_parser.py -i $OUTPUT/netstat.raw -o $OUTPUT")
-fi
-if [[ $SAMPLE_IRQ -eq 1 ]]; then
-    TRACERS+=("$HELPERS_DIR/interrupts/interrupts_sampler.sh -o $OUTPUT/interrupts.raw -p 1")
-    POST_PARSE+=("$HELPERS_DIR/interrupts/interrupts_parser.py -i $OUTPUT/interrupts.raw -o $OUTPUT")
-fi
-if [[ $SAMPLE_DISKSTATS -eq 1 ]]; then
-    TRACERS+=("$HELPERS_DIR/diskstats/diskstats_sampler.sh -o $OUTPUT/diskstats.raw -p 1")
-    POST_PARSE+=("$HELPERS_DIR/diskstats/diskstats_parser.py -i $OUTPUT/diskstats.raw -o $OUTPUT")
-fi
+for name in "${!BUNDLED[@]}"; do
+    TRACERS+=("sample $OUTPUT/$name.raw ${SAMPLE_CMD[$name]}")
+    POST_PARSE+=("$HELPERS_DIR/$name/${name}_parser.py -i $OUTPUT/$name.raw -o $OUTPUT")
+done
 if [[ ${#PROBE_LIST[@]} -gt 0 ]]; then
     probe_args=""
     for f in "${PROBE_LIST[@]}"; do

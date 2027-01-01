@@ -40,7 +40,7 @@ class DurationTracker:
         return (name, start, dur)
 
 
-def handle_sched_swtich_event(info, cpu, duration, timestamp):
+def handle_sched_switch_event(info, cpu, duration, timestamp):
     regex = (
         r"prev_comm=(.+?) prev_pid=(-?\d+) prev_prio=\S+ prev_state=(\S+) "
         r"==> next_comm=(.+?) next_pid=(-?\d+) next_prio=\S+"
@@ -54,15 +54,12 @@ def handle_sched_swtich_event(info, cpu, duration, timestamp):
         int(sched[4]),
     )
 
-    pid = cpu
-    event = "sched"
-
     # Ignore the swapper thread
     if not "swapper" in cur:
-        duration.entry(f"{event}-{cur_pid}@{cpu}", (cur, timestamp))
+        duration.entry(f"sched-{cur_pid}@{cpu}", (cur, timestamp))
 
     if not "swapper" in prev:
-        return duration.exit(f"{event}-{prev_pid}@{cpu}", timestamp)
+        return duration.exit(f"sched-{prev_pid}@{cpu}", timestamp)
     else:
         return None
 
@@ -140,6 +137,22 @@ def handle_softirq_end_event(info, cpu, duration, timestamp):
     return exit_info
 
 
+# Events that open a slice: event -> handler
+START_EVENTS = {
+    "block_rq_insert": handle_bio_start_event,
+    "irq_handler_entry": handle_irq_handler_start_event,
+    "softirq_entry": handle_softirq_start_event,
+}
+# Events that close it: event -> (track group, handler)
+END_EVENTS = {
+    "block_rq_complete": ("block_rq", handle_bio_end_event),
+    "irq_handler_exit": ("irq_handler", handle_irq_handler_end_event),
+    "softirq_exit": ("softirq", handle_softirq_end_event),
+}
+# Grouped by CPU; any other event goes on a track of its thread.
+CPU_TRACKS = {"sched_switch", "cpu_idle", "irq_handler", "softirq", "block_rq"}
+
+
 def parse_ftrace(trace, file, start_ts=None):
     # ftrace line: name-pid (tgid) [cpu] stat time: event: info
     # ``start_ts`` (seconds, boot clock — matches /proc/uptime and tracer.sh's
@@ -148,22 +161,6 @@ def parse_ftrace(trace, file, start_ts=None):
     name = r"[\w<>\-.:/() ]"
     regex = rf"({name}+)-(\d+)\s+(\([\d -]+\))\s+\[(\d+)\]\s+([\w.]+)\s+(\d+\.\d+):\s+(\w+):\s(.+)"
 
-    events = set()
-    cpu_track_events = set(
-        [
-            "sched_switch",
-            "cpu_idle",
-            "irq_handler",
-            "softirq",
-            "device_pm_callback",
-            "block_rq",
-        ]
-    )
-
-    pid_map = {}
-
-    # Record the max CPU number during parsing of the ftrace event
-    cpu_max = 0
     duration = DurationTracker()
     bio_lane_ends = {}  # cpu -> end time of the last slice in each lane
     timestamp = None
@@ -199,51 +196,25 @@ def parse_ftrace(trace, file, start_ts=None):
         if start_ts is not None and time < start_ts:
             continue
 
-        events.add(event)
-        pid_map[process_id] = name
-
-        cpu_max = max(cpu, cpu_max)
-
         # Perfetto wants nanoseconds
         timestamp = int(time * 10**9)
 
         counter = None
-        goto_next = False
         exit_info = None
         if event == "sched_switch":
-            exit_info = handle_sched_swtich_event(info, cpu, duration, timestamp)
-            goto_next = False if exit_info else True
+            exit_info = handle_sched_switch_event(info, cpu, duration, timestamp)
+            if not exit_info:
+                continue
         elif event == "cpu_idle":
             counter = handle_cpu_idle_event(info)
-        elif "block_rq" in event:
-            if event == "block_rq_insert":
-                event = "block_rq"
-                handle_bio_start_event(info, cpu, duration, timestamp)
-                goto_next = True
-            elif event == "block_rq_complete":
-                event = "block_rq"
-                exit_info = handle_bio_end_event(info, cpu, duration, timestamp)
-        elif "irq_handler" in event:
-            if event == "irq_handler_entry":
-                event = "irq_handler"
-                handle_irq_handler_start_event(info, cpu, duration, timestamp)
-                goto_next = True
-            elif event == "irq_handler_exit":
-                event = "irq_handler"
-                exit_info = handle_irq_handler_end_event(info, cpu, duration, timestamp)
-        elif "softirq" in event:
-            if event == "softirq_entry":
-                event = "softirq"
-                handle_softirq_start_event(info, cpu, duration, timestamp)
-                goto_next = True
-            elif event == "softirq_exit":
-                event = "softirq"
-                exit_info = handle_softirq_end_event(info, cpu, duration, timestamp)
-
-        if goto_next:
+        elif event in START_EVENTS:
+            START_EVENTS[event](info, cpu, duration, timestamp)
             continue
+        elif event in END_EVENTS:
+            event, handler = END_EVENTS[event]
+            exit_info = handler(info, cpu, duration, timestamp)
 
-        if event in cpu_track_events:
+        if event in CPU_TRACKS:
             track_name = f"CPU{cpu}"
             if event == "block_rq" and exit_info:
                 # Requests overlap, but slices on one track must nest. They come

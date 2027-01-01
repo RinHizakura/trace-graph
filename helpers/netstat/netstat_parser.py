@@ -37,7 +37,7 @@ def _parse_netstat_block(lines):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("-i", "--input", required=True, help="raw netstat samples produced by netstat_sampler.sh")
+    ap.add_argument("-i", "--input", required=True, help="raw netstat samples recorded by tracer.sh")
     ap.add_argument("-o", "--output-dir", required=True, help="directory to write netstat.counter into")
     args = ap.parse_args()
 

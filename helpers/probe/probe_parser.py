@@ -15,39 +15,17 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from counter_file import CounterFile
+from counter_file import CounterFile, iter_ts_samples
 
 
-def _read(file):
-    """Return (funcs, name2func, samples) from a probe raw file.
-
-    The @PROBES header lists ``func=kprobe_event_name`` pairs so we can map
-    the kprobe_profile rows back to the user-facing function name.
-    """
-    funcs = []
+def _parse_probes_header(line):
+    """Map kprobe event names back to functions, from the first line of the raw
+    file: ``@PROBES func=kprobe_event_name ...``."""
     name2func = {}
-    samples = []
-    ts = None
-    lines = []
-    for raw in file:
-        line = raw.rstrip("\n")
-        if line.startswith("@PROBES "):
-            for token in line.split()[1:]:
-                if "=" not in token:
-                    continue
-                func, name = token.split("=", 1)
-                funcs.append(func)
-                name2func[name] = func
-        elif line.startswith("@TS "):
-            if ts is not None:
-                samples.append((ts, lines))
-            ts = line[4:].strip()
-            lines = []
-        else:
-            lines.append(line)
-    if ts is not None:
-        samples.append((ts, lines))
-    return funcs, name2func, samples
+    for token in line.split()[1:]:
+        func, _, name = token.partition("=")
+        name2func[name] = func
+    return name2func
 
 
 def _parse_kprobe_profile(lines, name2func):
@@ -79,14 +57,13 @@ def main():
 
     os.makedirs(args.output_dir, exist_ok=True)
     with open(args.input) as f:
-        funcs, name2func, samples = _read(f)
-
-    cf = CounterFile(os.path.join(args.output_dir, "probe.counter"))
-    cf.declare_columns(funcs)
-    for ts, lines in samples:
-        pairs = _parse_kprobe_profile(lines, name2func)
-        if pairs:
-            cf.write(ts, pairs)
+        name2func = _parse_probes_header(f.readline())
+        cf = CounterFile(os.path.join(args.output_dir, "probe.counter"))
+        cf.declare_columns(name2func.values())
+        for ts, lines in iter_ts_samples(f):
+            pairs = _parse_kprobe_profile(lines, name2func)
+            if pairs:
+                cf.write(ts, pairs)
     cf.flush()
 
 
